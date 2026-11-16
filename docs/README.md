@@ -13,6 +13,7 @@ Documentation for users deploying and operating Kepler:
 - [Configuration Guide](user/configuration.md) - Configuring Kepler for your environment
 - [Metrics Reference](user/metrics.md) - Available Prometheus metrics exported by Kepler
 - [Redfish BMC Power Monitoring](user/redfish.md) - Setting up and troubleshooting platform power from server BMCs
+- [Sample PromQL Queries](user/promql-queries.md) - Common and recommended PromQL queries across nodes, pods, and containers
 
 ### [Developer Documentation](developer/)
 
