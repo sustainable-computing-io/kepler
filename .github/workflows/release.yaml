@@ -39,6 +39,15 @@ jobs:
             exit 1
           fi
 
+      - name: Require release commit on main
+        shell: bash
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+            printf '%s\n' "Release tag must point to a commit on main" >&2
+            exit 1
+          fi
+
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
