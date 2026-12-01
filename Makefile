@@ -81,6 +81,7 @@ IMG_BASE ?= quay.io/sustainable_computing_io
 KEPLER_IMAGE ?= $(IMG_BASE)/kepler:$(VERSION)
 ADDITIONAL_TAGS ?=
 IMAGE_ARCHES ?= amd64 arm64
+IMAGE_INDEX_METADATA ?=
 
 # Test parameters
 TEST_PKGS:= $(shell go list ./... | grep -vE '(cmd|testutil)')
@@ -248,13 +249,31 @@ image-multi: ## Docker multi-arch image build (local)
 push: ## Docker image push to registry
 	$(call docker_push,$(KEPLER_IMAGE),$(ADDITIONAL_TAGS))
 
-# Push multi-architecture Docker images and create manifest
+# Buildx can combine the platform indexes that carry attestations.
 .PHONY: push-multi
 push-multi: ## Docker multi-arch manifest push
-	@set -e; for arch in $(IMAGE_ARCHES); do \
-		docker push $(KEPLER_IMAGE)-$$arch; \
-	done
-	$(call docker_manifest_push,$(KEPLER_IMAGE),$(ADDITIONAL_TAGS),$(IMAGE_ARCHES))
+	@set -eu; \
+	image="$(KEPLER_IMAGE)"; \
+	image_repo=$${image%:*}; \
+	set --; \
+	for arch in $(IMAGE_ARCHES); do \
+		arch_image="$$image-$$arch"; \
+		push_output=$$(docker push "$$arch_image"); \
+		printf '%s\n' "$$push_output"; \
+		digest=$$(printf '%s\n' "$$push_output" | awk -v tag="$${arch_image##*:}:" \
+			'$$1 == tag && $$2 == "digest:" && $$3 ~ /^sha256:[0-9a-f]+$$/ && length($$3) == 71 {print $$3}'); \
+		if [ -z "$$digest" ]; then \
+			printf 'No push digest for %s\n' "$$arch_image" >&2; \
+			exit 1; \
+		fi; \
+		set -- "$$@" "$$image_repo@$$digest"; \
+	done; \
+	tag_args="-t $$image"; \
+	for tag in $$(echo "$(ADDITIONAL_TAGS)" | tr -s , ' '); do \
+		tag_args="$$tag_args -t $$image_repo:$$tag"; \
+	done; \
+	docker buildx imagetools create $$tag_args \
+		$(if $(IMAGE_INDEX_METADATA),--metadata-file "$(IMAGE_INDEX_METADATA)") "$$@"
 
 # Run the application
 .PHONY: run
@@ -328,27 +347,6 @@ define docker_tag
 	for tag in $$(echo $$tags | tr -s , ' ' ); do \
 		docker tag $$img $$img_path:$$tag ;\
 	done \
-}
-endef
-
-# docker_manifest_push accepts an image:tag, a list of additional tags
-# comma-separated and a list of architectures space-separated. The per-arch
-# images foo:bar-<arch> must already be pushed. It creates and pushes a manifest
-# list for foo:bar and for each additional tag, e.g. foo:a, foo:b
-# It uses buildx imagetools because buildx pushes each per-arch image as an
-# index with an attestation manifest, which docker manifest create rejects.
-define docker_manifest_push
-@{ \
-	set -eu ;\
-	img="$(1)" ;\
-	tags="$(2)" ;\
-	img_path=$${img%:*} ;\
-	tag_args="-t $$img" ;\
-	for tag in $$(echo $$tags | tr -s , ' ' ); do \
-		tag_args="$$tag_args -t $$img_path:$$tag" ;\
-	done ;\
-	echo "creating manifest list $$tag_args" ;\
-	docker buildx imagetools create $$tag_args $(foreach arch,$(3),$$img-$(arch)) ;\
 }
 endef
 
