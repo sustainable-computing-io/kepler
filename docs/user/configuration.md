@@ -28,6 +28,7 @@ You can configure Kepler by passing flags when starting the service. The followi
 | `--web.listen-address`                        | Web server listen addresses (can be specified multiple times)           | `:28282`                        | Any valid host:port or :port format                                |
 | `--debug.pprof`                               | Enable pprof debugging endpoints                                        | `false`                         | `true`, `false`                                                    |
 | `--exporter.stdout`                           | Enable stdout exporter                                                  | `false`                         | `true`, `false`                                                    |
+| `--exporter.stdout.interval`                  | Stdout power table refresh interval                                     | `2s`                            | Any duration greater than zero                                     |
 | `--exporter.prometheus`                       | Enable Prometheus exporter                                              | `true`                          | `true`, `false`                                                    |
 | `--metrics`                                   | Metrics levels to export (can be specified multiple times)              | `node,process,container,vm,pod` | `node`, `process`, `container`, `vm`, `pod`                        |
 | `--kube.enable`                               | Monitor kubernetes                                                      | `false`                         | `true`, `false`                                                    |
@@ -63,6 +64,9 @@ kepler --web.listen-address=:8080 --web.listen-address=localhost:9090
 
 # Enable stdout exporter and disable Prometheus exporter
 kepler --exporter.stdout=true --exporter.prometheus=false
+
+# Print the power table every 10 seconds
+kepler --exporter.stdout=true --exporter.stdout.interval=10s
 
 # Enable Kubernetes monitoring with specific kubeconfig and node name
 kepler --kube.enable=true --kube.config=/path/to/kubeconfig --kube.node-name=my-node
@@ -140,6 +144,7 @@ rapl:
 exporter:
   stdout:       # stdout exporter related config
     enabled: false # disabled by default
+    interval: 2s   # Power table refresh interval; must be greater than zero
   prometheus:   # prometheus exporter related config
     enabled: true
     debugCollectors:
@@ -237,9 +242,9 @@ monitor:
 
 - **staleness**: Duration after which data computed by the monitor is considered stale and recomputed when requested again (default: 500ms). Especially useful when multiple Prometheus instances are scraping Kepler, ensuring they receive the same data within the staleness window. Should be shorter than the monitor interval.
 
-- **maxTerminated**: Maximum number of terminated workloads (processes, containers, VMs, pods) to keep in memory until the data is exported. This prevents unbounded memory growth in high-churn environments. Set 0 to disable. When the limit is reached, workloads with the lowest cumulative energy in the primary energy zone are removed first.
+- **maxTerminated**: Maximum number of terminated workloads (processes, containers, VMs, pods) to keep in memory until the data is exported. This prevents unbounded memory growth in high-churn environments. Set 0 to disable. When the limit is reached, workloads with the lowest cumulative energy are removed first. Cumulative energy is the energy in the primary energy zone plus the GPU energy attributed to the workload (VMs have no GPU energy, so only the primary zone counts for them).
 
-- **minTerminatedEnergyThreshold**: Minimum energy consumption threshold (in joules) for terminated workloads to be tracked. Only terminated workloads with energy consumption above this threshold will be included in the tracking. This helps filter out short-lived processes that consume minimal energy. Default is 10 joules.
+- **minTerminatedEnergyThreshold**: Minimum energy consumption threshold (in joules) for terminated workloads to be tracked. A terminated workload is tracked when its primary zone energy plus its GPU energy reaches this threshold, so a GPU job that uses little CPU is still kept. This helps filter out short-lived processes that consume minimal energy. Default is 10 joules.
 
 ### 🗄️ Host Configuration
 
@@ -322,6 +327,7 @@ rapl:
 exporter:
   stdout:       # stdout exporter related config
     enabled: false # disabled by default
+    interval: 2s   # Power table refresh interval; must be greater than zero
   prometheus:   # prometheus exporter related config
     enabled: true
     debugCollectors:
@@ -337,6 +343,7 @@ exporter:
 
 - **stdout**: Configuration for the stdout exporter
   - `enabled`: Enable or disable the stdout exporter (default: false)
+  - `interval`: Power table refresh interval (default: `2s`); must be greater than zero. Increase this interval to print the power table less often. Snapshot reuse is controlled by `monitor.staleness`.
 
 - **prometheus**: Configuration for the Prometheus exporter
   - `enabled`: Enable or disable the Prometheus exporter (default: true)
@@ -565,6 +572,8 @@ bmcs:
   - Useful when Kepler doesn't recognize your power monitoring chip or when default pairings are incorrect
   - Config rules take precedence over hardcoded defaults
 
+`zones` and `chipRules` apply whenever hwmon is the selected meter, through `cpu.preferredMeters` or the fallback when RAPL is unavailable. They don't need `forceEnabled`.
+
 **Chip Rule Fields:**
 
 | Field          | Description                                                               |
@@ -662,11 +671,11 @@ On a GPU in MIG mode, Kepler splits the GPU's active power across MIG instances 
 
 When a piece is missing, Kepler keeps running and falls back as follows:
 
-| Situation                                      | What Kepler reports                                                                                                                                                                                         |
-|------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| dcgm-exporter not reachable when Kepler starts | The GPU's active power is split equally across all processes on the GPU, whatever MIG instance they run in. Kepler doesn't retry, so restart the pod once dcgm-exporter is up.                              |
-| dcgm-exporter stops responding later           | Collection intervals where the request fails get no per-process GPU power. After 3 failed requests in a row, Kepler stops using dcgm-exporter and switches to the equal split above until the pod restarts. |
-| NVML fails to initialize                       | Kepler logs `GPU vendor init failed` and reports no GPU metrics on that node. CPU metrics are not affected.                                                                                                 |
+| Situation                                      | What Kepler reports                                                                                                                                                                                                                                                             |
+|------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| dcgm-exporter not reachable when Kepler starts | The GPU's active power is split equally across all processes on the GPU, whatever MIG instance they run in. Kepler doesn't retry, so restart the pod once dcgm-exporter is up.                                                                                                  |
+| dcgm-exporter stops responding later           | Collection intervals where the request fails get no per-process GPU power. After 3 failed requests in a row, Kepler switches to the equal split above and tries dcgm-exporter again every 30 seconds. Once it responds, Kepler goes back to splitting by MIG instance activity. |
+| NVML fails to initialize                       | Kepler logs `GPU vendor init failed` and reports no GPU metrics on that node. CPU metrics are not affected.                                                                                                                                                                     |
 
 #### Prometheus Power Input
 

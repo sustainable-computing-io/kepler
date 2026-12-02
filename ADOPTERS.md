@@ -1,7 +1,7 @@
 # Kepler Adopters
 
-See the list of organizations using Kepler on the
-[Kepler Adopters](https://sustainable-computing.io/project/adopters/) page.
+The Kepler adopters page is now maintained in the
+[Kepler community repository](https://github.com/sustainable-computing-io/community).
 
-To add your organization, follow
-[these instructions](https://sustainable-computing.io/project/contributing/#kepler-adopters).
+To discover organizations using Kepler or learn how to add your organization,
+visit the [Kepler Adopters page](https://github.com/sustainable-computing-io/community/blob/main/ADOPTERS.md).

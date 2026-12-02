@@ -15,15 +15,16 @@
 | Julian Legler         | TU Berlin       | JulianLegler   | <julian.legler@tu-berlin.de>     | Technical Committee, Repository Oversight                     |
 | Himanshu Verma        | Independent     | bitflicker64   | <himnshuverma10152006@gmail.com> | Technical Committee                                           |
 | Diana Todea           | VictoriaMetrics | didiViking     | <diane.todea@gmail.com>          | Community Engagement, Repository Oversight                    |
-| Mary Baldwin Hughes   | Independent     | marybaldwin    | <marymbaldwin@gmail.com>         | Community Engagement                                          |
+| Mary Baldwin Hughes   | Independent     | marybaldwin    | <marymbaldwin@gmail.com>         | Technical Committee, Community Engagement                     |
 | Leonor Oliveira       | Grafana Labs    | leonorfmartins | <leonorfmartins@gmail.com>       | Repository Oversight                                          |
 
 ## Off-cycle maintainers
 
 An off-cycle maintainer is a contributor granted project write/merge access exceptionally outside the standard governance or scheduled nomination cycle.
 
-| Name | Company | Github ID | Email | Role | Date |
-|------|---------|-----------|-------|------|------|
+| Name         | Company     | Github ID | Email                                        | Role       | Date       |
+|--------------|-------------|-----------|----------------------------------------------|------------|------------|
+| Granite Tait | Independent | granman3  | <45244251+granman3@users.noreply.github.com> | Maintainer | 2026-11-27 |
 
 This list must be kept in sync with the
 [CNCF Project Maintainers list](https://github.com/cncf/foundation/blob/master/project-maintainers.csv).
