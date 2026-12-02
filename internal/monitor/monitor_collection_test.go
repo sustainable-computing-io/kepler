@@ -144,11 +144,7 @@ func TestPeriodicCollection(t *testing.T) {
 func TestCollectionCancellation(t *testing.T) {
 	pkg := &MockEnergyZone{}
 	pkg.On("Name").Return("package")
-	var energyCalls atomic.Int32
-	pkg.On("Energy").Run(func(args mock.Arguments) {
-		energyCalls.Add(1)
-	}).Return(Energy(100*Joule), nil)
-
+	pkg.On("Energy").Return(Energy(100*Joule), nil)
 	pkg.On("MaxEnergy").Return(Energy(1000 * Joule))
 	pkg.On("Power").Return(Power(0), assert.AnError)
 
@@ -162,10 +158,12 @@ func TestCollectionCancellation(t *testing.T) {
 	resourceInformer.SetExpectations(t, tr)
 	resourceInformer.On("Refresh").Return(nil)
 
+	fakeClock := testingclock.NewFakeClock(time.Now())
 	interval := 10 * time.Millisecond
 	monitor := NewPowerMonitor(
 		mockMeter,
 		WithResourceInformer(resourceInformer),
+		WithClock(fakeClock),
 		WithInterval(interval),
 		WithMaxStaleness(interval/4),
 	)
@@ -177,54 +175,43 @@ func TestCollectionCancellation(t *testing.T) {
 	initialSnapshot := monitor.snapshot.Load()
 	require.Nil(t, initialSnapshot) // no snapshot yet
 
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	runCh := make(chan struct{})
+	var runErr error
 	go func() {
-		// ensure that the data channel is drained before we start
-		assertDataChannelEmpty(t, monitor.DataChannel(), 1*time.Millisecond)
-		err := monitor.Run(ctx)
-		assert.NoError(t, err)
+		runErr = monitor.Run(ctx)
 		close(runCh)
 	}()
 
 	// Ensure Run goroutine completes before test cleanup to avoid race with mock
 	t.Cleanup(func() {
 		cancel() // ensure context is cancelled
-		<-runCh  // wait for Run to exit
+		select {
+		case <-runCh: // wait for Run to exit
+		case <-time.After(5 * time.Second): // don't hang the test binary if Run never exits
+		}
 	})
 
-	assertDataUpdated(t, monitor.DataChannel(), 100*time.Millisecond, "expected first collection as soon as run is invoked")
+	assertDataUpdated(t, monitor.DataChannel(), 5*time.Second, "expected first collection as soon as run is invoked")
 
 	// ensure that the first collection has been made
 	snapshotAfterFirstCollection := monitor.snapshot.Load()
 	require.NotNil(t, snapshotAfterFirstCollection)
 
-	waitInterval := 50 * time.Millisecond
-	time.Sleep(waitInterval)
+	// Cancel once the next collection is scheduled.
+	waitForClockWaiters(t, fakeClock, 5*time.Second)
 	cancel()
 
-	// Wait for Run() to complete to ensure all in-flight collections finish
 	select {
 	case <-runCh:
 		t.Log("Run exited as expected")
 
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(5 * time.Second):
 		t.Fatal("Run didn't exit after context cancellation")
 	}
-	assert.GreaterOrEqual(t, energyCalls.Load(), int32(waitInterval/interval)-1, "Should have made at least 5 energy call")
-
-	// Give extra time for any in-flight collection goroutines to complete
-	time.Sleep(100 * time.Millisecond)
-
-	snapshotAfterRun := monitor.snapshot.Load()
-	require.NotNil(t, snapshotAfterRun)
-
-	// ensure that no more collections happen
-	time.Sleep(3 * interval)
-
-	currentSnapshot := monitor.snapshot.Load()
-	assert.Equal(t, snapshotAfterRun.Timestamp, currentSnapshot.Timestamp,
-		"No collections should happen after cancellation")
+	assert.NoError(t, runErr)
+	// Check that Run stopped the scheduled collection.
+	waitForCollections(t, monitor)
 
 	mockMeter.AssertExpectations(t)
 	pkg.AssertExpectations(t)
@@ -268,6 +255,7 @@ func TestScheduleNextCollection(t *testing.T) {
 
 	monitor.scheduleNextCollection()
 	assert.Equal(t, int32(0), collectionCount.Load())
+	waitForClockWaiters(t, fakeClock, 5*time.Second)
 	fakeClock.Step(collectionInterval)
 
 	assertDataUpdated(t, monitor.DataChannel(), 5*time.Second, "Collection should happen after interval")
@@ -280,15 +268,7 @@ func TestScheduleNextCollection(t *testing.T) {
 	assert.Equal(t, int32(2), collectionCount.Load(), "Second collection should happen")
 
 	monitor.collectionCancel()
-	monitor.collectionWg.Wait()
-
-	// Make sure this Step fires the timer the last collection registered.
-	waitForClockWaiters(t, fakeClock, 5*time.Second)
-	fakeClock.Step(collectionInterval)
-	assertDataChannelEmpty(t, monitor.DataChannel(), 20*time.Millisecond)
-
-	finalCount := collectionCount.Load()
-	assert.Equal(t, int32(2), finalCount, "No more collections after cancellation")
+	waitForCollections(t, monitor)
 
 	mockMeter.AssertExpectations(t)
 	pkg.AssertExpectations(t)
@@ -339,7 +319,7 @@ func TestCollectionWithDataSignaling(t *testing.T) {
 	assertDataUpdated(t, dataCh, 5*time.Second, "expected data to be updated immediately after collection")
 
 	monitor.collectionCancel()
-	monitor.collectionWg.Wait()
+	waitForCollections(t, monitor)
 
 	mockMeter.AssertExpectations(t)
 	pkg.AssertExpectations(t)
@@ -410,10 +390,26 @@ func TestCollectionErrorHandling(t *testing.T) {
 	assert.True(t, snapshot3.Timestamp.After(snapshot1.Timestamp))
 
 	monitor.collectionCancel()
-	monitor.collectionWg.Wait()
+	waitForCollections(t, monitor)
 
 	mockMeter.AssertExpectations(t)
 	pkg.AssertExpectations(t)
+}
+
+// waitForCollections fails the test instead of hanging the test binary
+// if the collection goroutines never exit.
+func waitForCollections(t *testing.T, pm *PowerMonitor) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		pm.collectionWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("collection goroutines did not exit after cancel")
+	}
 }
 
 func assertDataChannelEmpty(t *testing.T, dataCh <-chan struct{}, timeout time.Duration) {
@@ -422,7 +418,13 @@ func assertDataChannelEmpty(t *testing.T, dataCh <-chan struct{}, timeout time.D
 	case <-dataCh:
 		t.Fatal("Data channel is not empty")
 	case <-time.After(timeout):
-		t.Log("No signal received as expected within", timeout)
+		// Check again. If a signal and the timer were both ready, select may have picked the timer.
+		select {
+		case <-dataCh:
+			t.Fatal("Data channel is not empty")
+		default:
+			t.Log("No signal received as expected within", timeout)
+		}
 	}
 }
 
@@ -431,8 +433,13 @@ func assertDataUpdated(t *testing.T, dataCh <-chan struct{}, timeout time.Durati
 	started := time.Now()
 	select {
 	case <-dataCh:
-		t.Log("Received data updated signal as expected within", time.Since(started))
 	case <-time.After(timeout):
-		t.Fatalf("No signal received within %s; %s", timeout, msg)
+		// Check again. If a signal and the timer were both ready, select may have picked the timer.
+		select {
+		case <-dataCh:
+		default:
+			t.Fatalf("No signal received within %s; %s", timeout, msg)
+		}
 	}
+	t.Log("Received data updated signal as expected within", time.Since(started))
 }

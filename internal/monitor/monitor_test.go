@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -299,31 +300,33 @@ func TestPowerMonitor_Run(t *testing.T) {
 	resourceInformer.SetExpectations(t, tr)
 	resourceInformer.On("Refresh").Return(nil)
 
-	monitor := NewPowerMonitor(mockMeter, WithResourceInformer(resourceInformer))
+	fakeClock := testingclock.NewFakeClock(time.Now())
+	monitor := NewPowerMonitor(mockMeter, WithResourceInformer(resourceInformer), WithClock(fakeClock))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	err := monitor.Init()
 	require.NoError(t, err)
+	dataCh := monitor.DataChannel()
+	assertDataUpdated(t, dataCh, 5*time.Second, "Init should signal the data channel")
 
 	// Start Run in a go routine since it  should blocks until context cancellation
-	runComplete := make(chan struct{})
+	runErr := make(chan error, 1)
 	go func() {
-		err := monitor.Run(ctx)
-		assert.NoError(t, err)
-		close(runComplete)
+		runErr <- monitor.Run(ctx)
 	}()
 
-	time.Sleep(10 * time.Millisecond)
+	// Wait for Run's first collection so the cancel lands while Run is running.
+	assertDataUpdated(t, dataCh, 5*time.Second, "first collection should signal after Run starts")
 
 	// cancel to stop Running
 	cancel()
 
 	// Wait for Run to complete
 	select {
-	case <-runComplete:
-		// Run completed as expected
-	case <-time.After(100 * time.Millisecond):
+	case err := <-runErr:
+		assert.NoError(t, err)
+	case <-time.After(5 * time.Second):
 		t.Fatal("Run didn't exit after context cancellation")
 	}
 
@@ -342,7 +345,6 @@ func TestPowerMonitor_Run_WithTimeout(t *testing.T) {
 
 	pkg.On("Energy").Return(Energy(100*Joule), nil)
 
-	mockMeter.On("Init", mock.Anything).Return(nil).Once()
 	mockMeter.On("Zones").Return([]EnergyZone{pkg}, nil)
 	mockMeter.On("PrimaryEnergyZone").Return(pkg, nil)
 
@@ -351,70 +353,25 @@ func TestPowerMonitor_Run_WithTimeout(t *testing.T) {
 	resourceInformer.SetExpectations(t, tr)
 	resourceInformer.On("Refresh").Return(nil)
 
-	monitor := NewPowerMonitor(mockMeter, WithResourceInformer(resourceInformer))
+	// Bubble time advances only when every goroutine is blocked, so the durations below do not depend on CPU load.
+	synctest.Test(t, func(t *testing.T) {
+		fakeClock := testingclock.NewFakeClock(time.Now())
+		monitor := NewPowerMonitor(mockMeter, WithResourceInformer(resourceInformer), WithClock(fakeClock))
 
-	err := monitor.Init()
-	require.NoError(t, err)
+		err := monitor.Init()
+		require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
 
-	startTime := time.Now()
-	err = monitor.Run(ctx) // will block until context times out
-	duration := time.Since(startTime)
+		startTime := time.Now()
+		err = monitor.Run(ctx) // will block until context times out
+		duration := time.Since(startTime)
 
-	assert.NoError(t, err)
-	assert.GreaterOrEqual(t, duration, 50*time.Millisecond)
-	assert.Less(t, duration, 100*time.Millisecond, "Run should exit promptly after context expires")
-}
-
-// TestPowerMonitor_FullInitRunShutdownCycle tests the complete lifecycle
-func TestPowerMonitor_FullInitRunShutdownCycle(t *testing.T) {
-	mockMeter := &MockCPUPowerMeter{}
-
-	zone := &MockEnergyZone{}
-	zone.On("Name").Return("test-zone")
-	zone.On("MaxEnergy").Return(Energy(1000 * Joule))
-	zone.On("Power").Return(Power(0), assert.AnError)
-	zone.On("Energy").Return(Energy(100*Joule), nil)
-	mockMeter.On("Zones").Return([]EnergyZone{zone}, nil)
-	mockMeter.On("PrimaryEnergyZone").Return(zone, nil)
-
-	tr := CreateTestResources()
-	resourceInformer := &MockResourceInformer{}
-	resourceInformer.SetExpectations(t, tr)
-	resourceInformer.On("Refresh").Return(nil)
-
-	monitor := NewPowerMonitor(mockMeter, WithResourceInformer(resourceInformer))
-
-	err := monitor.Init()
-	require.NoError(t, err)
-
-	// Start Run in goroutine
-	ctx, cancel := context.WithCancel(context.Background())
-	runComplete := make(chan struct{})
-	go func() {
-		err := monitor.Run(ctx)
 		assert.NoError(t, err)
-		close(runComplete)
-	}()
-
-	// short delay to ensure Run is executing
-	time.Sleep(10 * time.Millisecond)
-
-	// cancel context to stop Run
-	cancel()
-
-	// wait for Run to complete
-	select {
-	case <-runComplete:
-		// Success
-	case <-time.After(100 * time.Millisecond):
-		t.Fatal("Run didn't exit after context cancellation")
-	}
-
-	mockMeter.AssertExpectations(t)
-	zone.AssertExpectations(t)
+		assert.GreaterOrEqual(t, duration, 50*time.Millisecond)
+		assert.Less(t, duration, 100*time.Millisecond, "Run should exit promptly after context expires")
+	})
 }
 
 func TestPowerMonitor_Shutdown(t *testing.T) {
