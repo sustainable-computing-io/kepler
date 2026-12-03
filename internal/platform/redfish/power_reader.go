@@ -367,7 +367,7 @@ func (pr *PowerReader) readPowerSubsystem(chassis *schemas.Chassis) ([]Reading, 
 	for j, powerSupply := range powerSupplies {
 		outputWatts, inputWatts, err := pr.powerSupplyWatts(powerSupply)
 		if err != nil {
-			// A rejected session fails every request, so let ReadAll log in again.
+			// A rejected session fails every request, so let ReadAll log in again
 			if isUnauthorized(err) {
 				return nil, fmt.Errorf("failed to read power supply %s: %w", powerSupply.ID, err)
 			}
@@ -411,7 +411,7 @@ func (pr *PowerReader) readPowerSubsystem(chassis *schemas.Chassis) ([]Reading, 
 // powerSupplyWatts returns the output and input watts of a power supply.
 // Redfish puts the readings in the PowerSupplyMetrics resource that the power
 // supply links to. Some BMCs, and the DMTF public-rackmount mockup, instead set
-// PowerOutputWatts and PowerInputWatts on the power supply itself; those are
+// PowerOutputWatts and PowerInputWatts on the power supply itself. Those are
 // used when the metrics resource is missing or has no output reading.
 func (pr *PowerReader) powerSupplyWatts(powerSupply *schemas.PowerSupplyUnit) (output, input float64, err error) {
 	metrics, err := powerSupply.Metrics()
