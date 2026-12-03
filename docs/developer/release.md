@@ -8,6 +8,14 @@ This document describes the release workflow for Kepler.
 - Container images are stored in Quay.io
 - The workflow is fully automated through GitHub Actions
 
+## Release tags
+
+The release workflow rejects a version tag unless its commit is on `main`.
+Maintainers must also configure an active GitHub tag ruleset for `v*` that
+restricts tag creation, updates, and deletion to release maintainers. GitHub
+loads a tag-triggered workflow from the tagged commit, so the workflow check
+cannot replace the tag ruleset.
+
 ## Archive signatures
 
 The release workflow signs the final binary and Helm chart archives with
