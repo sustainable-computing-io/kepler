@@ -29,10 +29,17 @@ data:
     exporter:
       stdout:
         enabled: false
+        interval: 2s # Power table refresh interval; must be greater than zero
       prometheus:
         enabled: true
         debugCollectors:
           - go
+        metricsLevel:
+          - node
+          - process
+          - container
+          - vm
+          - pod
     web:
       configFile: ""
       listenAddresses:
@@ -44,6 +51,9 @@ data:
       enabled: false
       config: ""
       nodeName: ""
+      podName: ""
+      podNamespace: ""
+      containerName: kepler
       podInformer:
         mode: kubelet          # "kubelet" (default) or "apiserver"
         pollInterval: 15s      # Poll interval for kubelet mode (default: 15s)
@@ -51,6 +61,10 @@ data:
       fake-cpu-meter:
         enabled: false # DEPRECATED: set cpu.preferredMeters: ["fake"] instead. Overrides cpu.preferredMeters and emits a deprecation warning when true.
         zones: []
+      fake-gpu-meter:
+        enabled: false
+        deviceCount: 1
+        sharingMode: time-slicing
     # EXPERIMENTAL FEATURES - These features are experimental and may be unstable
     # and are disabled by default
     experimental:
@@ -68,3 +82,4 @@ data:
         enabled: false
         idlePower: 0 # GPU idle power in Watts (0 = auto-detect)
         dcgmEndpoint: "" # dcgm-exporter metrics URL for MIG (auto-discovered if empty)
+        metricsCacheTTL: 2s # dcgm-exporter metrics cache TTL for MIG (0s disables cache)

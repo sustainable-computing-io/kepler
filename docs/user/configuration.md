@@ -28,11 +28,15 @@ You can configure Kepler by passing flags when starting the service. The followi
 | `--web.listen-address`                        | Web server listen addresses (can be specified multiple times)           | `:28282`                        | Any valid host:port or :port format                                |
 | `--debug.pprof`                               | Enable pprof debugging endpoints                                        | `false`                         | `true`, `false`                                                    |
 | `--exporter.stdout`                           | Enable stdout exporter                                                  | `false`                         | `true`, `false`                                                    |
+| `--exporter.stdout.interval`                  | Stdout power table refresh interval                                     | `2s`                            | Any duration greater than zero                                     |
 | `--exporter.prometheus`                       | Enable Prometheus exporter                                              | `true`                          | `true`, `false`                                                    |
 | `--metrics`                                   | Metrics levels to export (can be specified multiple times)              | `node,process,container,vm,pod` | `node`, `process`, `container`, `vm`, `pod`                        |
 | `--kube.enable`                               | Monitor kubernetes                                                      | `false`                         | `true`, `false`                                                    |
 | `--kube.config`                               | Path to a kubeconfig file                                               | `""`                            | Any valid file path                                                |
 | `--kube.node-name`                            | Name of kubernetes node on which kepler is running                      | `""`                            | Any valid node name                                                |
+| `--kube.pod-name`                             | Name of the pod kepler is running in                                    | `""`                            | Any valid pod name                                                 |
+| `--kube.pod-namespace`                        | Namespace of the pod kepler is running in                               | `""`                            | Any valid namespace                                                |
+| `--kube.container-name`                       | Name of kepler's container in its pod                                   | `kepler`                        | Any valid container name                                           |
 | `--experimental.platform.redfish.enabled`     | Enable experimental Redfish BMC power monitoring                        | `false`                         | `true`, `false`                                                    |
 | `--experimental.platform.redfish.node-name`   | Node name for experimental Redfish platform power monitoring            | `""`                            | Any valid node name                                                |
 | `--experimental.platform.redfish.config-file` | Path to experimental Redfish BMC configuration file                     | `""`                            | Any valid file path                                                |
@@ -41,6 +45,7 @@ You can configure Kepler by passing flags when starting the service. The followi
 | `--experimental.gpu.enabled`                  | Enable experimental GPU power monitoring                                | `false`                         | `true`, `false`                                                    |
 | `--experimental.gpu.idle-power`               | GPU idle power in Watts (0 = auto-detect)                               | `0`                             | Any non-negative float                                             |
 | `--experimental.gpu.dcgm-endpoint`            | dcgm-exporter metrics endpoint for MIG power attribution                | `""` (auto-discover)            | URL (e.g., `http://10.0.0.1:9400/metrics`)                         |
+| `--experimental.gpu.metrics-cache-ttl`        | dcgm-exporter metrics cache TTL for MIG power attribution               | `2s`                            | Non-negative Go duration; `0s` disables caching                    |
 
 ### 💡 Examples
 
@@ -59,6 +64,9 @@ kepler --web.listen-address=:8080 --web.listen-address=localhost:9090
 
 # Enable stdout exporter and disable Prometheus exporter
 kepler --exporter.stdout=true --exporter.prometheus=false
+
+# Print the power table every 10 seconds
+kepler --exporter.stdout=true --exporter.stdout.interval=10s
 
 # Enable Kubernetes monitoring with specific kubeconfig and node name
 kepler --kube.enable=true --kube.config=/path/to/kubeconfig --kube.node-name=my-node
@@ -126,7 +134,7 @@ host:
   procfs: /proc # Path to procfs filesystem (default: /proc)
 
 cpu:
-  meters: ["rapl", "hwmon"]  # Ordered priority of CPU power-meter backends.
+  preferredMeters: ["rapl", "hwmon"]  # Ordered priority of CPU power-meter backends.
                              # Built-in backends: rapl, hwmon, fake.
                              # The first backend that initializes and reports zones is used.
 
@@ -136,6 +144,7 @@ rapl:
 exporter:
   stdout:       # stdout exporter related config
     enabled: false # disabled by default
+    interval: 2s   # Power table refresh interval; must be greater than zero
   prometheus:   # prometheus exporter related config
     enabled: true
     debugCollectors:
@@ -150,7 +159,7 @@ exporter:
 
 debug:          # debug related config
   pprof:        # pprof related config
-    enabled: true
+    enabled: false
 
 web:
   configFile: "" # Path to TLS server config file
@@ -161,6 +170,9 @@ kube:           # kubernetes related config
   enabled: false    # Enable kubernetes monitoring (default: false)
   config: ""        # Path to kubeconfig file (optional if running in-cluster)
   nodeName: ""      # Name of the kubernetes node (required when enabled)
+  podName: ""       # Name of the pod Kepler runs in (with podNamespace, attributes Kepler's own processes)
+  podNamespace: ""  # Namespace of the pod Kepler runs in
+  containerName: kepler  # Name of Kepler's container in its pod
   podInformer:      # Pod informer configuration
     mode: kubelet          # "kubelet" (default) or "apiserver"
     pollInterval: 15s      # Poll interval for kubelet mode (default: 15s)
@@ -180,12 +192,17 @@ experimental:   # experimental features (no stability guarantees)
     enabled: false                    # Enable GPU power monitoring (default: false)
     idlePower: 0                      # GPU idle power in Watts, 0 = auto-detect (default: 0)
     dcgmEndpoint: ""                  # dcgm-exporter metrics URL for MIG (auto-discovered if empty)
+    metricsCacheTTL: 2s               # dcgm-exporter metrics cache TTL for MIG, 0s disables cache (default: 2s)
 
 # WARN: DO NOT ENABLE THIS IN PRODUCTION - for development/testing only
 dev:
   fake-cpu-meter:
     enabled: false
     zones: []  # Zones to be enabled, empty enables all default zones
+  fake-gpu-meter:
+    enabled: false
+    deviceCount: 1            # Number of fake GPUs to simulate (default: 1)
+    sharingMode: time-slicing # GPU sharing mode: "exclusive" or "time-slicing" (default: "time-slicing")
 ```
 
 ## 🧩 Configuration Options in Detail
@@ -220,11 +237,11 @@ monitor:
 
 - **interval**: The monitor's refresh interval. All processes with a lifetime less than this interval will be ignored. Setting to 0s disables monitor refreshes.
 
-- **staleness**: Duration after which data computed by the monitor is considered stale and recomputed when requested again. Especially useful when multiple Prometheus instances are scraping Kepler, ensuring they receive the same data within the staleness window. Should be shorter than the monitor interval.
+- **staleness**: Duration after which data computed by the monitor is considered stale and recomputed when requested again (default: 500ms). Especially useful when multiple Prometheus instances are scraping Kepler, ensuring they receive the same data within the staleness window. Should be shorter than the monitor interval.
 
-- **maxTerminated**: Maximum number of terminated workloads (processes, containers, VMs, pods) to keep in memory until the data is exported. This prevents unbounded memory growth in high-churn environments. Set 0 to disable. When the limit is reached, the least power consuming terminated workloads are removed first.
+- **maxTerminated**: Maximum number of terminated workloads (processes, containers, VMs, pods) to keep in memory until the data is exported. This prevents unbounded memory growth in high-churn environments. Set 0 to disable. When the limit is reached, workloads with the lowest cumulative energy are removed first. Cumulative energy is the energy in the primary energy zone plus the GPU energy attributed to the workload (VMs have no GPU energy, so only the primary zone counts for them).
 
-- **minTerminatedEnergyThreshold**: Minimum energy consumption threshold (in joules) for terminated workloads to be tracked. Only terminated workloads with energy consumption above this threshold will be included in the tracking. This helps filter out short-lived processes that consume minimal energy. Default is 10 joules.
+- **minTerminatedEnergyThreshold**: Minimum energy consumption threshold (in joules) for terminated workloads to be tracked. A terminated workload is tracked when its primary zone energy plus its GPU energy reaches this threshold, so a GPU job that uses little CPU is still kept. This helps filter out short-lived processes that consume minimal energy. Default is 10 joules.
 
 ### 🗄️ Host Configuration
 
@@ -257,11 +274,15 @@ Examples:
 # Default order — try RAPL first, then hwmon
 cpu:
   preferredMeters: ["rapl", "hwmon"]
+```
 
+```yaml
 # Force hwmon, skip RAPL
 cpu:
   preferredMeters: ["hwmon"]
+```
 
+```yaml
 # Development mode
 cpu:
   preferredMeters: ["fake"]
@@ -296,6 +317,7 @@ rapl:
 exporter:
   stdout:       # stdout exporter related config
     enabled: false # disabled by default
+    interval: 2s   # Power table refresh interval; must be greater than zero
   prometheus:   # prometheus exporter related config
     enabled: true
     debugCollectors:
@@ -311,10 +333,11 @@ exporter:
 
 - **stdout**: Configuration for the stdout exporter
   - `enabled`: Enable or disable the stdout exporter (default: false)
+  - `interval`: Power table refresh interval (default: `2s`); must be greater than zero. Increase this interval to print the power table less often. Snapshot reuse is controlled by `monitor.staleness`.
 
 - **prometheus**: Configuration for the Prometheus exporter
   - `enabled`: Enable or disable the Prometheus exporter (default: true)
-  - `debugCollectors`: List of debug collectors to enable (available: "go", "process")
+  - `debugCollectors`: List of debug collectors to enable (default: `["go"]`; available: "go", "process")
   - `metricsLevel`: List of metric levels to expose. Controls the granularity of metrics exported:
     - `node`: Node-level metrics (system-wide power consumption)
     - `process`: Process-level metrics (per-process power consumption)
@@ -327,11 +350,11 @@ exporter:
 ```yaml
 debug:
   pprof:
-    enabled: true
+    enabled: false
 ```
 
 - **pprof**: Configuration for pprof debugging
-  - `enabled`: When enabled, this exposes [pprof](https://golang.org/pkg/net/http/pprof/) debug endpoints that can be used for profiling Kepler (default: true)
+  - `enabled`: When enabled, this exposes [pprof](https://golang.org/pkg/net/http/pprof/) debug endpoints that can be used for profiling Kepler (default: false)
 
 ### 🌐 Web Configuration
 
@@ -362,6 +385,10 @@ tls_server_config:
 Kepler always exposes two health endpoints on the web server, intended for
 Kubernetes [liveness and readiness probes](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/).
 They require no configuration.
+
+> **Note**: The probe endpoints were added in **v0.12.0**. Older images return
+> `404` for `/probe/*`, so a liveness probe pointed at them keeps failing and
+> the pod restart-loops. Keep your manifests and your image on the same release.
 
 | Endpoint        | Probe     | Healthy response           | Unhealthy response                              |
 |-----------------|-----------|----------------------------|-------------------------------------------------|
@@ -396,8 +423,25 @@ readinessProbe:
   periodSeconds: 10
 ```
 
-> **Note**: When TLS is enabled via `web.configFile`, probes must use
-> `scheme: HTTPS`.
+When TLS is enabled via `web.configFile`, the probes must use HTTPS. Add
+`scheme: HTTPS` under `httpGet` in both probes:
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /probe/livez
+    port: http
+    scheme: HTTPS
+  initialDelaySeconds: 10
+  periodSeconds: 60
+readinessProbe:
+  httpGet:
+    path: /probe/readyz
+    port: http
+    scheme: HTTPS
+  initialDelaySeconds: 5
+  periodSeconds: 10
+```
 
 ### 🐳 Kubernetes Configuration
 
@@ -406,6 +450,9 @@ kube:
   enabled: false    # Enable kubernetes monitoring
   config: ""        # Path to kubeconfig file
   nodeName: ""      # Name of the kubernetes node
+  podName: ""       # Name of the pod Kepler runs in
+  podNamespace: ""  # Namespace of the pod Kepler runs in
+  containerName: kepler  # Name of Kepler's container in its pod
   podInformer:
     mode: kubelet          # "kubelet" or "apiserver"
     pollInterval: 15s      # Poll interval for kubelet mode
@@ -423,6 +470,12 @@ kube:
   - This helps Kepler identify which node it's monitoring
   - Must match the actual node name in the Kubernetes cluster
   - Required when `enabled` is set to `true`
+
+- **podName**, **podNamespace**, **containerName**: Where Kepler itself runs (optional)
+  - Set `podName` and `podNamespace` together, from the downward API; `containerName` defaults to `kepler`
+  - Needed when Kepler runs unprivileged: its private cgroup namespace hides its own cgroup path, so Kepler finds its container through the pod informer instead and reports its own energy use under it
+  - Only used when Kepler's own cgroup is the namespace root (a private cgroup namespace); in the host cgroup namespace (privileged, or cgroup v1) the setting has no effect and Kepler is attributed from its cgroup path as usual
+  - Without them Kepler's own processes are counted as regular processes and its container and pod are missing from the `kepler_container_*` and `kepler_pod_*` series
 
 - **podInformer**: Configuration for how Kepler discovers pod metadata
   - **mode**: Pod informer mode (default: `kubelet`)
@@ -446,6 +499,8 @@ experimental:
     chipRules: []
   gpu:
     enabled: false
+    idlePower: 0
+    dcgmEndpoint: ""
 ```
 
 ⚠️ **WARNING**: This section contains experimental features with no stability guarantees.
@@ -490,10 +545,10 @@ bmcs:
 
 #### hwmon Power Monitoring
 
-- **enabled**: Enable experimental hwmon power monitoring (default: false)
-  - When enabled, Kepler will collect power metrics from hwmon sensors
-  - Available on architectures with hwmon power sensors
-  - Error will be returned if hwmon is not available
+- **forceEnabled**: Deprecated option to force hwmon instead of RAPL (default: false)
+  - Use `cpu.preferredMeters: ["hwmon"]` instead
+  - The default meter order tries hwmon if RAPL is unavailable
+  - Forcing hwmon requires available hwmon power sensors
 
 - **zones**: List of hwmon zones to enable (default: all available power zones)
   - By default, Kepler enables all available hwmon power zones
@@ -503,6 +558,8 @@ bmcs:
   - Allows overriding hardcoded chip rules or adding support for new chips
   - Useful when Kepler doesn't recognize your power monitoring chip or when default pairings are incorrect
   - Config rules take precedence over hardcoded defaults
+
+`zones` and `chipRules` apply whenever hwmon is the selected meter, through `cpu.preferredMeters` or the fallback when RAPL is unavailable. They don't need `forceEnabled`.
 
 **Chip Rule Fields:**
 
@@ -518,7 +575,7 @@ bmcs:
 
 ```yaml
 cpu:
-  meters: ["hwmon"]
+  preferredMeters: ["hwmon"]
 experimental:
   hwmon:
     zones: ["power1", "power2"]
@@ -528,7 +585,7 @@ experimental:
 
 ```yaml
 cpu:
-  meters: ["hwmon"]
+  preferredMeters: ["hwmon"]
 experimental:
   hwmon:
     zones: []
@@ -555,10 +612,14 @@ experimental:
 - **idlePower**: GPU idle power in Watts (default: 0 = auto-detect)
   - When set to 0, Kepler auto-detects idle power by tracking the minimum power observed when no compute processes are running
   - Set to a non-zero value to override auto-detection (useful when GPUs are always under load and true idle cannot be observed)
-- **dcgmEndpoint**: dcgm-exporter Prometheus metrics URL for MIG power attribution (default: auto-discover)
-  - Required when GPUs are in MIG mode — NVML cannot provide per-instance utilization in MIG mode
-  - If empty, Kepler auto-discovers the local dcgm-exporter pod via K8s API
+- **dcgmEndpoint**: dcgm-exporter Prometheus metrics URL for activity-weighted MIG power attribution (default: auto-discover)
+  - DCGM supplies activity measurements for weighted allocation across MIG instances. Kepler uses equal-share fallback when the DCGM backend is unavailable.
+  - If empty, Kepler auto-discovers the local dcgm-exporter pod via K8s API; set an explicit URL when discovery is unavailable.
   - **Note**: When deploying with MIG, the Kepler container must have `NVIDIA_VISIBLE_DEVICES=all` and `NVIDIA_MIG_MONITOR_DEVICES=all` environment variables set for NVML to see all MIG devices. These are included in the default manifests and Helm chart.
+- **metricsCacheTTL**: dcgm-exporter metrics cache TTL for MIG power attribution (default: 2s)
+  - Prevents HTTP request storms when querying multiple MIG instances
+  - Set to `0s` to disable caching and fetch metrics on every query
+  - **Note**: YAML `experimental.gpu.*` settings are only applied when `experimental.gpu.enabled: true` is set in the same file. When enabling GPU monitoring with `--experimental.gpu.enabled`, use `--experimental.gpu.metrics-cache-ttl` instead of this key.
 
 **Example:**
 
@@ -567,7 +628,41 @@ experimental:
   gpu:
     enabled: true
     idlePower: 17.5  # Override idle power to 17.5W (0 = auto-detect)
+    metricsCacheTTL: 1s
 ```
+
+#### MIG Power Attribution
+
+On a GPU in MIG mode, Kepler splits the GPU's active power across MIG instances using the `DCGM_FI_PROF_GR_ENGINE_ACTIVE` value that [dcgm-exporter](https://github.com/NVIDIA/dcgm-exporter) reports for each instance, then across the processes in each instance using NVML utilization. This depends on a second component, so check the following when you set it up:
+
+- **dcgm-exporter must export `DCGM_FI_PROF_GR_ENGINE_ACTIVE`.** It is in dcgm-exporter's default metric lists. If you use a custom counters file, keep it in. Kepler reads no other dcgm-exporter metric.
+- **Some GPUs don't report it.** dcgm-exporter has no `DCGM_FI_PROF_GR_ENGINE_ACTIVE` for MIG instances on H100 and H200 GPUs ([NVIDIA/DCGM#226](https://github.com/NVIDIA/DCGM/issues/226)). Kepler then finds no active MIG instance, logs `no active MIG instances found, skipping power attribution`, and doesn't attribute that GPU's active power to processes. Node-level GPU metrics such as `kepler_node_gpu_active_joules_total` are still reported.
+- **Finding dcgm-exporter.** When `dcgmEndpoint` is empty, Kepler looks up a dcgm-exporter pod on its own node through the Kubernetes API, in any namespace, with the label `app=nvidia-dcgm-exporter` (GPU Operator) or `app.kubernetes.io/name=dcgm-exporter` (standalone chart). This needs `list` on pods across the cluster and the `NODE_NAME` environment variable, which the Helm chart and the manifests already set up. If no pod is found or it doesn't answer, Kepler tries `http://localhost:9400/metrics`, then `http://nvidia-dcgm-exporter.nvidia-gpu-operator.svc:9400/metrics`. Set `dcgmEndpoint` if dcgm-exporter runs anywhere else.
+- **NetworkPolicy.** With `networkPolicy.enabled: true`, the chart's default `egress: []` blocks all outgoing traffic, so Kepler can reach neither dcgm-exporter nor the Kubernetes API server. Allow both. For dcgm-exporter on its default port:
+
+  ```yaml
+  networkPolicy:
+    enabled: true
+    egress:
+      - to:
+          - namespaceSelector: {}
+            podSelector:
+              matchLabels:
+                app: nvidia-dcgm-exporter
+        ports:
+          - protocol: TCP
+            port: 9400
+  ```
+
+- **MIG changes need a restart.** Kepler reads each GPU's MIG mode and its MIG instances once, at startup. After you enable or disable MIG, or change the MIG layout, restart the Kepler pod on that node. This includes the case where Kepler starts before the GPU Operator's MIG manager has finished configuring the GPUs.
+
+When a piece is missing, Kepler keeps running and falls back as follows:
+
+| Situation                                      | What Kepler reports                                                                                                                                                                                                                                                             |
+|------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| dcgm-exporter not reachable when Kepler starts | The GPU's active power is split equally across all processes on the GPU, whatever MIG instance they run in. Kepler doesn't retry, so restart the pod once dcgm-exporter is up.                                                                                                  |
+| dcgm-exporter stops responding later           | Collection intervals where the request fails get no per-process GPU power. After 3 failed requests in a row, Kepler switches to the equal split above and tries dcgm-exporter again every 30 seconds. Once it responds, Kepler goes back to splitting by MIG instance activity. |
+| NVML fails to initialize                       | Kepler logs `GPU vendor init failed` and reports no GPU metrics on that node. CPU metrics are not affected.                                                                                                                                                                     |
 
 ### 🧑‍🔬 Development Configuration
 
@@ -577,6 +672,10 @@ cpu:
 dev:
   fake-cpu-meter:
     zones: []
+  fake-gpu-meter:
+    enabled: false
+    deviceCount: 1
+    sharingMode: time-slicing
 ```
 
 ⚠️ **WARNING**: This section is for development and testing only. Do not enable in production.
@@ -585,6 +684,10 @@ dev:
   - Select via `cpu.preferredMeters: ["fake"]` (preferred)
   - `dev.fake-cpu-meter.enabled: true` is **deprecated**: it overrides `cpu.preferredMeters` and emits a deprecation warning
   - `zones`: Specific zones to enable, empty enables all
+- **fake-gpu-meter**: When enabled, uses a fake GPU backend instead of real NVIDIA hardware
+  - `enabled`: Set to `true` to enable fake GPU meter. This takes precedence over `experimental.gpu.enabled`, so the experimental GPU flag does not also need to be enabled
+  - `deviceCount`: Number of simulated GPUs. Must be greater than 0 (default: 1)
+  - `sharingMode`: Set to `"exclusive"` or `"time-slicing"` (default: `"time-slicing"`). When fake GPU processes are present (stress-ng workers whose cwd matches `KEPLER_FAKE_GPU_WORKLOAD_DIR`), this changes attribution: exclusive splits active power equally across those PIDs, and time-slicing splits it by the fake utilization samples (80/20 for the first two PIDs).
 
 ## 📖 Further Reading
 

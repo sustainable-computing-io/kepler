@@ -9,9 +9,9 @@ repos:
         name: markdown-table-format
         language: node
         additional_dependencies:
-          - markdown-table-formatter
-        pass_filenames: false
-        entry: bash -c "markdown-table-formatter"
+          - markdown-table-formatter@2.1.0
+        types: [markdown]
+        entry: markdown-table-formatter
 
   # NOTE: This hook lints commit messages within a specified range, ideal for validating all commits in a PR.
   # Environment variables $FROM (start of range) and $TO (end of range) are set in PR Checks workflow.
@@ -54,10 +54,21 @@ repos:
         exclude: go\.(sum|mod)$
 
   - repo: https://github.com/golangci/golangci-lint
-    rev: v2.1.6
+    rev: v2.15.0
     hooks:
       - id: golangci-lint
         args: [--timeout=5m]
+
+  - repo: local
+    hooks:
+      - id: govulncheck
+        name: govulncheck
+        language: golang
+        additional_dependencies:
+          - golang.org/x/vuln/cmd/govulncheck@v1.9.0
+        pass_filenames: false
+        files: (\.go|^go\.(mod|sum))$
+        entry: govulncheck ./...
 
   - repo: https://github.com/alessandrojcm/commitlint-pre-commit-hook
     rev: v9.22.0
@@ -95,3 +106,16 @@ repos:
       - id: helmlint
         name: helm-lint
         files: ^manifests/helm/[^/]+/(Chart\.yaml|values\.yaml|templates/.*)$
+
+  # GPU-enabled helm-lint: covers variants the helmlint hook above cannot
+  # run (it does not accept --set flags).
+  - repo: local
+    hooks:
+      - id: helm-lint-gpu
+        name: helm-lint (gpu enabled)
+        language: system
+        pass_filenames: false
+        files: ^manifests/helm/[^/]+/(Chart\.yaml|values\.yaml|templates/.*)$
+        entry: >
+          bash -c 'helm lint manifests/helm/kepler
+          --set config.experimental.gpu.enabled=true'

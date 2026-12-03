@@ -6,6 +6,11 @@ on: # yamllint disable-line rule:truthy
 # default permissions as read only
 permissions: read-all
 
+# cancel superseded runs so they don't hold the self-hosted runner
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check-changes:
     runs-on: ubuntu-latest
@@ -13,10 +18,10 @@ jobs:
       changes: ${{ steps.filter.outputs.changes }}
     steps:
       - name: checkout source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: filter changes
-        uses: dorny/paths-filter@v4
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
           filters: |
@@ -37,13 +42,13 @@ jobs:
       # NOTE: In case of self-hosted runners, tools like docker, make, kubectl etc. are installed at the time of setting up the runner.
       # Hence, we don't need to install them as part of the job.
       - name: Checkout source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
 
       - name: Setup Go
-        uses: actions/setup-go@v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -53,7 +58,14 @@ jobs:
         run: |
           CGO_ENABLED=1 make test-e2e
 
+      - name: Install e2e dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y stress-ng
+
       - name: Run e2e tests
         shell: bash
         run: |
-          sudo ./bin/kepler-e2e.test -test.v -test.timeout=15m
+          # This runner has no NVIDIA GPU, so the GPU tests use the fake GPU meter.
+          sudo ./bin/kepler-e2e.test -test.v -test.timeout=15m -gpu.fake

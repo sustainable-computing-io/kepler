@@ -4,6 +4,7 @@
 package resource
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -207,7 +208,7 @@ func TestVMInfoFromCmdLine(t *testing.T) {
 		},
 		expected: expect{
 			hypervisor: KVMHypervisor,
-			vmID:       "2f7573722f62696e", // First 16 chars of hex hash
+			vmID:       "d655e8dfaee6da14", // xxhash of the command line
 		},
 	}}
 
@@ -246,6 +247,91 @@ func TestQemuVMNameFromCmdLine(t *testing.T) {
 			"-name=test-vm",
 		},
 		expected: "test-vm",
+	}, {
+		name: "Positional name with options (Proxmox)",
+		cmdline: []string{
+			"/usr/bin/kvm",
+			"-id", "130",
+			"-name", "hub,debug-threads=on",
+		},
+		expected: "hub",
+	}, {
+		name: "Positional name with process and debug-threads options",
+		cmdline: []string{
+			"/usr/bin/qemu-system-x86_64",
+			"-name", "test-vm,process=qemu-test,debug-threads=on",
+		},
+		expected: "test-vm",
+	}, {
+		name: "Name with equals format and options",
+		cmdline: []string{
+			"/usr/bin/qemu-system-x86_64",
+			"-name=test-vm,debug-threads=on",
+		},
+		expected: "test-vm",
+	}, {
+		name: "Options only, without a name",
+		cmdline: []string{
+			"/usr/bin/qemu-system-x86_64",
+			"-name", "debug-threads=on",
+		},
+		expected: "",
+	}, {
+		name: "Positional name with an escaped comma",
+		cmdline: []string{
+			"/usr/bin/kvm",
+			"-name", "web,,1,debug-threads=on",
+		},
+		expected: "web,1",
+	}, {
+		name: "Guest name with an escaped comma",
+		cmdline: []string{
+			"/usr/bin/qemu-system-x86_64",
+			"-name", "guest=web,,2,debug-threads=on",
+		},
+		expected: "web,2",
+	}, {
+		name: "Name with consecutive escaped commas",
+		cmdline: []string{
+			"/usr/bin/qemu-system-x86_64",
+			"-name", "a,,,,b",
+		},
+		expected: "a,,b",
+	}, {
+		name: "Positional name with an escaped comma before an equals sign",
+		cmdline: []string{
+			"/usr/bin/kvm",
+			"-name", "web,,x=1,debug-threads=on",
+		},
+		expected: "web,x=1",
+	}, {
+		name: "Guest option after a positional name",
+		cmdline: []string{
+			"/usr/bin/qemu-system-x86_64",
+			"-name", "web,guest=db",
+		},
+		expected: "db",
+	}, {
+		name: "Repeated guest option, the last one wins",
+		cmdline: []string{
+			"/usr/bin/qemu-system-x86_64",
+			"-name", "guest=a,guest=b,debug-threads=on",
+		},
+		expected: "b",
+	}, {
+		name: "Escaped guest= inside another option's value",
+		cmdline: []string{
+			"/usr/bin/qemu-system-x86_64",
+			"-name", "web,process=a,,guest=b",
+		},
+		expected: "web",
+	}, {
+		name: "Empty positional name",
+		cmdline: []string{
+			"/usr/bin/qemu-system-x86_64",
+			"-name", ",debug-threads=on",
+		},
+		expected: "",
 	}, {
 		name: "No name argument",
 		cmdline: []string{
@@ -291,6 +377,21 @@ func TestExtractQemuMachineID(t *testing.T) {
 		},
 		expected: "test-vm",
 	}, {
+		name: "No UUID, fallback to positional VM name (Proxmox)",
+		cmdline: []string{
+			"/usr/bin/kvm",
+			"-id", "130",
+			"-name", "hub,debug-threads=on",
+		},
+		expected: "hub",
+	}, {
+		name: "No UUID, fallback to a name with an escaped comma",
+		cmdline: []string{
+			"/usr/bin/kvm",
+			"-name", "web,,1,debug-threads=on",
+		},
+		expected: "web,1",
+	}, {
 		name: "No UUID, no name",
 		cmdline: []string{
 			"/usr/bin/qemu-system-x86_64",
@@ -312,6 +413,23 @@ func TestExtractQemuMachineID(t *testing.T) {
 			assert.Equal(t, tc.expected, result)
 		})
 	}
+}
+
+func TestQemuEscapedCommaNamesKeepDistinctIDs(t *testing.T) {
+	// Without -uuid the VM ID falls back to the name: VMs whose names only differ after an
+	// escaped comma must not collapse onto the same ID.
+	first := extractQemuMachineID([]string{"/usr/bin/kvm", "-name", "web,,1,debug-threads=on"})
+	second := extractQemuMachineID([]string{"/usr/bin/kvm", "-name", "web,,2,debug-threads=on"})
+	assert.NotEqual(t, first, second)
+}
+
+func TestQemuOptionsOnlyNamesKeepDistinctIDs(t *testing.T) {
+	// "-name debug-threads=on" sets no guest name, so without -uuid the ID falls back to the
+	// command line hash: two such VMs must not share an ID.
+	_, first := vmInfoFromCmdLine([]string{"/usr/bin/kvm", "-name", "debug-threads=on", "-m", "1024"})
+	_, second := vmInfoFromCmdLine([]string{"/usr/bin/kvm", "-name", "debug-threads=on", "-m", "2048"})
+	assert.NotEqual(t, first, second)
+	assert.NotEqual(t, "debug-threads=on", first)
 }
 
 func TestExtractVBoxMachineID(t *testing.T) {
@@ -469,11 +587,19 @@ func TestGenerateVMID(t *testing.T) {
 	}{{
 		name:     "Short command",
 		fullCmd:  "/usr/bin/qemu",
-		expected: "2f7573722f62696e",
+		expected: "cdbfd0710b8238b4",
 	}, {
-		name:     "Long command gets truncated",
+		name:     "Long command is hashed, not truncated",
 		fullCmd:  "/usr/bin/qemu-system-x86_64 -name guest=test-vm -uuid 12345678-1234-5678-9abc-123456789abc",
-		expected: "2f7573722f62696e", // First 16 chars
+		expected: "aad0d042650095f6",
+	}, {
+		name:     "QEMU command with shared prefix (a)",
+		fullCmd:  "/usr/bin/qemu-system-x86_64 -m 1024 -drive file=a.img",
+		expected: "7aeca777286243a4",
+	}, {
+		name:     "QEMU command with shared prefix (b)",
+		fullCmd:  "/usr/bin/qemu-system-x86_64 -m 1024 -drive file=b.img",
+		expected: "f2b350d539712ab3",
 	}, {
 		name:     "Empty command",
 		fullCmd:  "",
@@ -486,6 +612,15 @@ func TestGenerateVMID(t *testing.T) {
 			assert.Equal(t, tc.expected, result)
 		})
 	}
+}
+
+func TestGenerateVMIDStableAndDistinct(t *testing.T) {
+	a := "/usr/bin/qemu-system-x86_64 -m 1024 -drive file=a.img"
+	b := "/usr/bin/qemu-system-x86_64 -m 1024 -drive file=b.img"
+
+	assert.Equal(t, generateVMID(a), generateVMID(a), "same command line must give the same ID")
+	assert.NotEqual(t, generateVMID(a), generateVMID(b), "command lines sharing a prefix must give different IDs")
+	assert.Len(t, generateVMID(a), 16)
 }
 
 func TestVMInfoFromProc(t *testing.T) {
@@ -724,4 +859,81 @@ func TestVMNameFromCmdLine(t *testing.T) {
 			assert.Equal(t, tc.expected, name)
 		})
 	}
+}
+
+func FuzzVMInfoFromCmdLine(f *testing.F) {
+	for _, cmdline := range [][]string{
+		{"/usr/bin/qemu-system-x86_64", "-name", "guest=test-vm,debug-threads=on", "-uuid", "df12672f-fedb-4f6f-9d51-0166868835fb"},
+		{"/usr/bin/qemu-system-x86_64", "-name", "guest=test-vm,debug-threads=on"},
+		{"/usr/bin/qemu-system-x86_64", "-name", "simple-vm"},
+		{"/usr/bin/qemu-system-x86_64", "-name=test-vm"},
+		{"/usr/bin/qemu-system-aarch64", "-name", "guest=arm-vm", "-uuid", "12345678-1234-5678-9abc-123456789abc"},
+		{"/usr/libexec/qemu-kvm", "-name", "guest=instance-0000008b,debug-threads=on", "-uuid", "df12672f-fedb-4f6f-9d51-0166868835fb"},
+		{"/usr/libexec/qemu-kvm", "-name", "guest=instance-0000008b,debug-threads=on"},
+		{"/usr/bin/kvm", "-name", "test-vm"},
+		{"/usr/lib/virtualbox/VBoxHeadless", "--comment", "ubuntu-server", "--startvm", "8a4c5e12-34ab-4f6f-9d51-0166868835fb"},
+		{"/usr/lib/virtualbox/VirtualBoxVM", "-comment", "win10", "-startvm", "df12672f-fedb-4f6f-9d51-0166868835fb"},
+		{"/usr/lib/virtualbox/VBoxSDL", "--comment", "sdl-vm"},
+		{"/usr/lib/vmware/bin/vmware-vmx", "-s", "vmx.stdio.keep=TRUE", "/home/user/vmware/UbuntuVM/UbuntuVM.vmx"},
+		{"/usr/local/lib/xen/bin/qemu-system-i386", "-xen-domid", "5", "-name", "debian-guest"},
+		{"/usr/bin/qemu-system-i386", "-name", "xen-guest", "-xen-domid"},
+		{"/usr/bin/firefox", "--profile", "/home/user/.mozilla/firefox"},
+		{"/usr/bin/qemu-system-x86_64", "-machine", "pc", "-m", "1024"},
+	} {
+		f.Add(strings.Join(cmdline, "\x00"))
+	}
+	f.Add("")
+	f.Add("\x00")
+	f.Add("/usr/bin/qemu-system-x86_64\x00-name\x00ゲスト-αβγ-" + strings.Repeat("本", 256))
+
+	f.Fuzz(func(t *testing.T, joined string) {
+		hv, id := vmInfoFromCmdLine(strings.Split(joined, "\x00"))
+		if hv == UnknownHypervisor && id != "" {
+			t.Errorf("unknown hypervisor with non-empty id %q", id)
+		}
+	})
+}
+
+func FuzzVMNameFromCmdLine(f *testing.F) {
+	for _, seed := range []struct {
+		cmdline    []string
+		hypervisor string
+	}{
+		{[]string{}, string(KVMHypervisor)},
+		{[]string{"/usr/bin/qemu-system-x86_64", "-name", "test"}, string(UnknownHypervisor)},
+		{[]string{"/usr/lib/virtualbox/VBoxHeadless", "--comment", "vbox-vm"}, string(VirtualBoxHypervisor)},
+		{[]string{"/usr/lib/vmware/bin/vmware-vmx", "/vms/TestVM/TestVM.vmx"}, string(VMwareHypervisor)},
+		{[]string{"/usr/local/lib/xen/bin/qemu-system-i386", "-name", "xen-guest"}, string(XenHypervisor)},
+		{[]string{"/usr/bin/qemu-system-x86_64", "-name", "guest=kepler-stuff_default,debug-threads=on"}, string(KVMHypervisor)},
+		{[]string{"/usr/bin/qemu-system-x86_64", "-name", "simple-vm"}, string(KVMHypervisor)},
+		{[]string{"/usr/bin/qemu-system-x86_64", "-name=test-vm"}, string(KVMHypervisor)},
+		{[]string{"/usr/bin/qemu-system-x86_64", "-name"}, string(KVMHypervisor)},
+		{[]string{"/usr/bin/qemu-system-x86_64", "-name", "0,,0"}, string(KVMHypervisor)},
+		{[]string{"/usr/bin/kvm", "-name", "guest=web,,1,debug-threads=on"}, string(KVMHypervisor)},
+		{[]string{"/usr/bin/kvm", "-name", "web,,x=1,debug-threads=on"}, string(KVMHypervisor)},
+		{[]string{"/usr/lib/virtualbox/VBoxHeadless", "--comment", "ubuntu-server"}, string(VirtualBoxHypervisor)},
+		{[]string{"/usr/lib/virtualbox/VirtualBoxVM", "-comment", "win10"}, string(VirtualBoxHypervisor)},
+		{[]string{"/usr/lib/vmware/bin/vmware-vmx", "/home/user/vmware/UbuntuVM/UbuntuVM.vmx"}, string(VMwareHypervisor)},
+	} {
+		f.Add(strings.Join(seed.cmdline, "\x00"), seed.hypervisor)
+	}
+	f.Add("", string(UnknownHypervisor))
+	f.Add("\x00", string(KVMHypervisor))
+	f.Add("/usr/bin/qemu-system-x86_64\x00-name\x00ゲスト-αβγ-"+strings.Repeat("本", 256), string(KVMHypervisor))
+
+	f.Fuzz(func(t *testing.T, joined, hypervisor string) {
+		cmdline := strings.Split(joined, "\x00")
+		name := vmNameFromCmdLine(cmdline, Hypervisor(hypervisor))
+		if name == "" {
+			return
+		}
+		// QEMU writes a literal comma as ",,", so the name can also appear in its escaped form
+		escaped := strings.ReplaceAll(name, ",", ",,")
+		for _, arg := range cmdline {
+			if strings.Contains(arg, name) || strings.Contains(arg, escaped) {
+				return
+			}
+		}
+		t.Errorf("name %q is not a substring of any cmdline arg %q", name, cmdline)
+	})
 }

@@ -4,8 +4,8 @@ This guide covers different methods to install and run Kepler (Kubernetes-based 
 
 ## Prerequisites
 
-- **For Local Installation**: Go 1.24.0+ and sudo access for hardware sensor access
-- **For Kubernetes**: Kubernetes cluster (v1.20+) with kubectl configured
+- **For Local Installation**: Use the Go version specified in the repository's [`go.mod`](../../go.mod) file. Root access is required to read RAPL energy counters.
+- **For Kubernetes**: Kubernetes cluster (v1.30+) with kubectl configured
 - **For Helm**: Helm 3.0+ installed
 
 ## Installation Methods
@@ -62,19 +62,20 @@ image:
   tag: "v0.10.0"
   pullPolicy: IfNotPresent
 
-resources:
-  limits:
-    cpu: 100m
-    memory: 400Mi
-  requests:
-    cpu: 100m
-    memory: 200Mi
+daemonset:
+  resources:
+    limits:
+      cpu: 100m
+      memory: 400Mi
+    requests:
+      cpu: 100m
+      memory: 200Mi
 
-tolerations:
-  - operator: Exists
+  tolerations:
+    - operator: Exists
 
-nodeSelector:
-  kubernetes.io/os: linux
+  nodeSelector:
+    kubernetes.io/os: linux
 
 # Enable ServiceMonitor for Prometheus
 serviceMonitor:
@@ -98,6 +99,82 @@ helm install kepler oci://quay.io/sustainable_computing_io/charts/kepler \
   --namespace kepler \
   --create-namespace \
   --values values.yaml
+```
+
+#### Enabling GPU Power Monitoring (NVIDIA GPU Operator)
+
+To export GPU power metrics on clusters with the [NVIDIA GPU Operator](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/overview.html), enable the experimental GPU flag. The chart then adds an `nvidia-libs` init container that copies `libnvidia-ml.so*` from the host driver path into an `emptyDir`, and points `LD_LIBRARY_PATH` at it:
+
+```bash
+helm install kepler oci://quay.io/sustainable_computing_io/charts/kepler \
+  --namespace kepler \
+  --create-namespace \
+  --set config.experimental.gpu.enabled=true
+```
+
+What this changes:
+
+- Adds an `nvidia-libs` init container that copies `libnvidia-ml.so*` into a 200Mi `emptyDir` using `cp -P` (preserves the driver symlink chain; `cp -L` can exceed the size limit when leftover driver versions are present).
+- Mounts that `emptyDir` read-only at `/usr/local/nvidia/lib64` and sets `LD_LIBRARY_PATH=/usr/local/nvidia/lib64`.
+- Mounts the host driver directory (default `/run/nvidia/driver`, overridable via `daemonset.nvidia.driverPath`) with `DirectoryOrCreate` so non-GPU nodes still schedule.
+- Runs the Kepler container privileged (and with `allowPrivilegeEscalation: true`), since the GPU device nodes reach the container only that way when the pod does not run under the NVIDIA runtime.
+
+Defaults assume the standard GPU Operator layout. Override via `values.yaml` if needed:
+
+```yaml
+config:
+  experimental:
+    gpu:
+      enabled: true
+
+daemonset:
+  nvidia:
+    driverPath: /run/nvidia/driver
+    nvmlInitImage:
+      repository: busybox
+      tag: 1.36.1
+```
+
+Note: `config.experimental.gpu.enabled` is intentionally coupled with the chart's `daemonset.nvidia.*` plumbing. Enabling the binary flag without the init path (or the reverse) is not a supported split. Leave `enabled: false` if you do not want GPU power monitoring.
+
+For GPUs in MIG mode, Kepler also needs dcgm-exporter. See [MIG Power Attribution](configuration.md#mig-power-attribution) for its requirements and limits.
+
+#### Enable Redfish with Helm
+
+Redfish BMC power monitoring needs a config file Kepler can read. Mount that Secret as its own directory. Do not use a `subPath` file under `/etc/kepler`; the chart already mounts the ConfigMap as that directory.
+
+Create the Secret, then install with a values file:
+
+```bash
+kubectl create namespace kepler
+kubectl -n kepler create secret generic redfish-config --from-file=redfish.yaml
+```
+
+```yaml
+# redfish-values.yaml
+daemonset:
+  extraVolumes:
+    - name: redfish-config
+      secret:
+        secretName: redfish-config
+  extraVolumeMounts:
+    - name: redfish-config
+      mountPath: /etc/kepler-redfish
+      readOnly: true
+
+config:
+  experimental:
+    platform:
+      redfish:
+        enabled: true
+        configFile: /etc/kepler-redfish/redfish.yaml
+```
+
+```bash
+helm install kepler oci://quay.io/sustainable_computing_io/charts/kepler \
+  --namespace kepler \
+  --create-namespace \
+  -f redfish-values.yaml
 ```
 
 #### Helm Management Commands
@@ -196,6 +273,8 @@ make cluster-down
 
 #### Manual Kubernetes Deployment
 
+The DaemonSet runs unprivileged with only `SYS_PTRACE`, the same as the Helm chart. To get `container_name` for Docker, Podman and nerdctl containers that do not run as root, set `privileged: true` and `allowPrivilegeEscalation: true` on the `kepler` container in `manifests/k8s/daemonset.yaml`. GPU monitoring needs the same change plus `enabled: true` under `config.experimental.gpu` in `manifests/k8s/configmap.yaml`.
+
 ```bash
 # Deploy using kustomize
 kubectl kustomize manifests/k8s | \
@@ -247,6 +326,68 @@ make deploy IMG_BASE=your-registry.com/yourorg VERSION=v1.0.0
 
 ## Verification
 
+### Verify release archives
+
+For a signed release, download the binary archive, Helm chart archive, and
+their matching `.sigstore.json` bundles from the same GitHub Release. Replace
+the example tag with the release you downloaded. Earlier releases have no
+signature bundles.
+
+```bash
+RELEASE_TAG=v1.2.3
+VERSION=${RELEASE_TAG#v}
+IDENTITY="https://github.com/sustainable-computing-io/kepler/.github/workflows/release.yaml@refs/tags/$RELEASE_TAG"
+
+cosign verify-blob "kepler-${VERSION}.linux-amd64.tar.gz" \
+  --bundle "kepler-${VERSION}.linux-amd64.tar.gz.sigstore.json" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+cosign verify-blob "kepler-helm-${VERSION}.tgz" \
+  --bundle "kepler-helm-${VERSION}.tgz.sigstore.json" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Use the archive that passed verification. Verify and pin the image before you
+install the chart, as shown below. These signatures do not provide Helm GPG
+provenance files, so `helm install --verify` does not check them.
+
+### Verify registry artifacts
+
+For a release with registry signatures, resolve the image tag to a digest and
+pull the OCI chart. Verify both digests against the release workflow identity.
+Replace the example tag with the release you want to install.
+
+```bash
+set -euo pipefail
+RELEASE_TAG=v1.2.3
+VERSION=${RELEASE_TAG#v}
+IDENTITY="https://github.com/sustainable-computing-io/kepler/.github/workflows/release.yaml@refs/tags/$RELEASE_TAG"
+IMAGE=quay.io/sustainable_computing_io/kepler
+CHART=quay.io/sustainable_computing_io/charts/kepler
+
+IMAGE_DIGEST=$(docker buildx imagetools inspect "$IMAGE:$RELEASE_TAG" --format '{{.Manifest.Digest}}')
+chart_output=$(helm pull "oci://$CHART" --version "$VERSION")
+[[ $chart_output =~ Digest:[[:space:]]*(sha256:[0-9a-f]{64}) ]]
+CHART_DIGEST=${BASH_REMATCH[1]}
+
+cosign verify "$IMAGE@$IMAGE_DIGEST" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+cosign verify "$CHART@$CHART_DIGEST" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+# Install the downloaded chart with the verified image digest.
+helm install kepler "kepler-${VERSION}.tgz" \
+  --set-string image.tag="$RELEASE_TAG@$IMAGE_DIGEST"
+```
+
+To install the chart archive from the GitHub Release instead, verify its blob
+signature and replace the chart path with `kepler-helm-${VERSION}.tgz`.
+
 ### Check Deployment Status
 
 ```bash
@@ -285,7 +426,9 @@ Look for key metrics like:
 
 ### Helm Chart Values
 
-Key configuration options in `values.yaml`:
+Key configuration options in `values.yaml` are below. See the [chart README](../../manifests/helm/kepler/README.md) for all of them.
+
+The container runs unprivileged by default with only the `SYS_PTRACE` capability. The defaults live in `daemonset.securityContext` and are listed in the chart README, so they are not repeated here. The Kustomize manifests (`manifests/k8s/daemonset.yaml`) use the same defaults.
 
 ```yaml
 # Image configuration
@@ -297,46 +440,44 @@ image:
 # DaemonSet configuration
 daemonset:
   hostPID: true
-  securityContext:
-    privileged: true
 
-# Resource limits
-resources:
-  limits:
-    cpu: 100m
-    memory: 400Mi
-  requests:
-    cpu: 100m
-    memory: 200Mi
+  # Resource limits
+  resources:
+    limits:
+      cpu: 100m
+      memory: 400Mi
+    requests:
+      cpu: 100m
+      memory: 200Mi
 
-# Node scheduling
-tolerations:
-  - operator: Exists
+  # Node scheduling
+  tolerations:
+    - operator: Exists
 
-nodeSelector:
-  kubernetes.io/os: linux
+  nodeSelector:
+    kubernetes.io/os: linux
 
 # Monitoring
 serviceMonitor:
   enabled: true
   interval: 30s
-  scrapeTimeout: 10s
 ```
 
 ### Environment-Specific Settings
 
-- **Development**: Use fake CPU meter when RAPL unavailable
-- **Production**: Ensure nodes have Intel RAPL support
+- **Development**: Use the fake CPU meter when hardware sensors are unavailable
+- **Production**: Ensure nodes expose supported RAPL or hwmon sensors
 - **Cloud**: May need different privilege configurations
 
 ## Troubleshooting
 
 ### Common Issues
 
-1. **Permission Denied**: Ensure privileged security context is enabled
-2. **No Metrics**: Check if nodes support Intel RAPL sensors
-3. **Pod Crashes**: Review logs for hardware access issues
-4. **ServiceMonitor Not Found**: Ensure Prometheus Operator is installed,
+1. **Permission Denied**: The chart runs Kepler unprivileged with only `SYS_PTRACE`; if your cluster policy strips it, or you see `permission denied` reading `/host/proc`, set `daemonset.securityContext.privileged=true` (Kustomize: `privileged: true` and `allowPrivilegeEscalation: true` in `manifests/k8s/daemonset.yaml`)
+2. **Missing Series After Upgrade**: The unprivileged default changes one output. `container_name` is empty for containers outside Kubernetes (Docker, Podman, nerdctl) whose process does not run as root, because Kepler cannot read `/proc/<pid>/environ` of another uid without `CAP_DAC_READ_SEARCH`. Set `daemonset.securityContext.privileged=true` to get it back (Kustomize: same change in `manifests/k8s/daemonset.yaml`)
+3. **No Metrics**: Check whether nodes expose supported RAPL or hwmon sensors
+4. **Pod Crashes**: Review logs for hardware access issues
+5. **ServiceMonitor Not Found**: Ensure Prometheus Operator is installed,
    or use the minimal deployment section above
 
 ### Debug Commands
@@ -353,12 +494,12 @@ kubectl exec -n kepler -it <pod-name> -- ls /sys/class/powercap/intel-rapl
 
 # Test with fake meter (development)
 helm upgrade kepler manifests/helm/kepler/ -n kepler \
-  --set env.KEPLER_FAKE_CPU_METER=true
+  --set 'config.cpu.preferredMeters[0]=fake'
 ```
 
 ### Getting Help
 
-- **Documentation**: <https://sustainable-computing.io/kepler/>
+- **Documentation**: <https://sustainable-computing.io/>
 - **Issues**: <https://github.com/sustainable-computing-io/kepler/issues>
 - **Discussions**: <https://github.com/sustainable-computing-io/kepler/discussions>
 - **Slack**: [#kepler channel in CNCF Slack](https://cloud-native.slack.com/archives/C06HYDN4A01)
@@ -368,7 +509,7 @@ helm upgrade kepler manifests/helm/kepler/ -n kepler \
 After successful installation:
 
 1. **Set up Prometheus**: Configure scraping of Kepler metrics
-2. **Install Grafana**: Use pre-built dashboards for visualization
+2. **Install Grafana**: Deploy the Kepler dashboards with the [Helm chart](../../manifests/helm/kepler/README.md#grafana-dashboards)
 3. **Configure Alerts**: Set up energy consumption alerts
 4. **Explore Metrics**: Learn about available energy metrics
 5. **Optimize Workloads**: Use insights to improve energy efficiency

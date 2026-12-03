@@ -1,6 +1,6 @@
 # EP-003: GPU Power Monitoring
 
-- **Status**: Draft (Reference Implementation Available)
+- **Status**: Implemented
 - **Maturity**: Experimental
 - **Author**: Vimal Kumar
 - **Created**: 2025-12-10
@@ -314,7 +314,7 @@ Where:
   activity_i = DCGM_FI_PROF_GR_ENGINE_ACTIVE for MIG instance i
 ```
 
-For detailed MIG implementation design, see [MIG Power Attribution Design](./mig-power-attribution.md).
+For detailed MIG implementation design, see [MIG Power Attribution Design](../design/architecture/mig-power-attribution.md).
 
 **MPS (Multi-Process Service):**
 

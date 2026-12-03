@@ -81,6 +81,7 @@ IMG_BASE ?= quay.io/sustainable_computing_io
 KEPLER_IMAGE ?= $(IMG_BASE)/kepler:$(VERSION)
 ADDITIONAL_TAGS ?=
 IMAGE_ARCHES ?= amd64 arm64
+IMAGE_INDEX_METADATA ?=
 
 # Test parameters
 TEST_PKGS:= $(shell go list ./... | grep -vE '(cmd|testutil)')
@@ -180,9 +181,15 @@ test-e2e: build ## Test e2e binary build (requires sudo to run)
 	@echo ""
 	@echo "Prerequisites: Intel RAPL, stress-ng (for workload tests)"
 
+# Guard the e2e overlay ConfigMap: kustomize replaces the whole config.yaml
+# string, so this diffs it against production and allows only fake-gpu-meter.enabled.
+.PHONY: check-e2e-overlay-config
+check-e2e-overlay-config: ## Confirm e2e overlay ConfigMap differs only by fake-gpu-meter.enabled
+	python3 ./hack/check-e2e-overlay-config.py
+
 # Build and run k8s e2e tests
 .PHONY: test-e2e-k8s
-test-e2e-k8s: ## Test K8s e2e (requires: make cluster-up image deploy)
+test-e2e-k8s: check-e2e-overlay-config ## Test K8s e2e (requires: make cluster-up image deploy with the e2e overlay)
 	@echo "Running K8s e2e tests..."
 	@echo "Optional flags:"
 	@echo "  -kepler.namespace=kepler"
@@ -190,7 +197,7 @@ test-e2e-k8s: ## Test K8s e2e (requires: make cluster-up image deploy)
 	@echo "  -kepler.metrics-port=8888"
 	@echo "  -kepler.local-port=28282"
 	@echo ""
-	cd test/e2e-k8s && $(GOTEST) -v -timeout=15m .
+	cd test/e2e-k8s && $(GOTEST) -v -count=1 -timeout=15m .
 
 # Generate metrics documentation
 .PHONY: gen-metrics-docs
@@ -233,8 +240,8 @@ image: ## Docker image build
 # Build multi-architecture Docker images (local, no push)
 .PHONY: image-multi
 image-multi: ## Docker multi-arch image build (local)
-	@for arch in $(IMAGE_ARCHES); do \
-		$(MAKE) image GOARCH=$$arch KEPLER_IMAGE=$(KEPLER_IMAGE)-$$arch; \
+	@set -e; for arch in $(IMAGE_ARCHES); do \
+		$(MAKE) image GOARCH=$$arch KEPLER_IMAGE=$(KEPLER_IMAGE)-$$arch ADDITIONAL_TAGS=; \
 	done
 
 # Push Docker image
@@ -242,15 +249,31 @@ image-multi: ## Docker multi-arch image build (local)
 push: ## Docker image push to registry
 	$(call docker_push,$(KEPLER_IMAGE),$(ADDITIONAL_TAGS))
 
-# Push multi-architecture Docker images and create manifest
+# Buildx can combine the platform indexes that carry attestations.
 .PHONY: push-multi
 push-multi: ## Docker multi-arch manifest push
-	@for arch in $(IMAGE_ARCHES); do \
-		docker push $(KEPLER_IMAGE)-$$arch; \
-	done
-	docker manifest create --amend $(KEPLER_IMAGE) \
-		$(foreach arch,$(IMAGE_ARCHES),$(KEPLER_IMAGE)-$(arch))
-	docker manifest push $(KEPLER_IMAGE)
+	@set -eu; \
+	image="$(KEPLER_IMAGE)"; \
+	image_repo=$${image%:*}; \
+	set --; \
+	for arch in $(IMAGE_ARCHES); do \
+		arch_image="$$image-$$arch"; \
+		push_output=$$(docker push "$$arch_image"); \
+		printf '%s\n' "$$push_output"; \
+		digest=$$(printf '%s\n' "$$push_output" | awk -v tag="$${arch_image##*:}:" \
+			'$$1 == tag && $$2 == "digest:" && $$3 ~ /^sha256:[0-9a-f]+$$/ && length($$3) == 71 {print $$3}'); \
+		if [ -z "$$digest" ]; then \
+			printf 'No push digest for %s\n' "$$arch_image" >&2; \
+			exit 1; \
+		fi; \
+		set -- "$$@" "$$image_repo@$$digest"; \
+	done; \
+	tag_args="-t $$image"; \
+	for tag in $$(echo "$(ADDITIONAL_TAGS)" | tr -s , ' '); do \
+		tag_args="$$tag_args -t $$image_repo:$$tag"; \
+	done; \
+	docker buildx imagetools create $$tag_args \
+		$(if $(IMAGE_INDEX_METADATA),--metadata-file "$(IMAGE_INDEX_METADATA)") "$$@"
 
 # Run the application
 .PHONY: run
@@ -291,10 +314,17 @@ cluster-down: ## K8s cluster teardown
 	VERSION=$(LOCAL_DEV_CLUSTER_VERSION) \
 	./hack/cluster.sh down
 
+# kustomize root for make deploy. Default is production manifests.
+# k8s-bm sets this to manifests/overlays/e2e to enable the fake GPU meter.
+KUSTOMIZE_DIR ?= manifests/k8s
+# Overlay patches live under manifests/k8s/patches/, outside the overlay
+# directory, so kustomize needs LoadRestrictionsNone for that path.
+KUSTOMIZE_FLAGS ?=
+
 # Deploy Kepler to the K8s cluster
 .PHONY: deploy
 deploy: ## Deploy Kepler to K8s cluster
-	kubectl kustomize manifests/k8s | \
+	kubectl kustomize $(KUSTOMIZE_FLAGS) $(KUSTOMIZE_DIR) | \
 	sed -e "s|<KEPLER_IMAGE>|$(KEPLER_IMAGE)|g" | \
 	kubectl apply --server-side --force-conflicts -f -
 

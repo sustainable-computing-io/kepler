@@ -72,15 +72,16 @@ func (pm *PowerMonitor) calculatePodPower(prev, newSnapshot *Snapshot) error {
 			continue
 		}
 
+		// Add GPU power read after the pod's processes exited (see calculateContainerPower).
+		terminated := prevPod.Clone()
+		if tail, ok := newSnapshot.gpuTailByPod[id]; ok {
+			terminated.GPUPower = tail.power
+			terminated.GPUEnergyTotal += tail.energy
+		}
+
 		// Add to internal tracker (which will handle priority-based retention)
 		// NOTE: Each terminated pod is only added once since a pod cannot be terminated twice
-		pm.terminatedPodsTracker.Add(prevPod.Clone())
-	}
-
-	// Skip if no running pods
-	if len(pods.Running) == 0 {
-		pm.logger.Debug("No running pods found, skipping pod power calculation")
-		return nil
+		pm.terminatedPodsTracker.Add(terminated)
 	}
 
 	node := pm.resources.Node()
@@ -99,43 +100,43 @@ func (pm *PowerMonitor) calculatePodPower(prev, newSnapshot *Snapshot) error {
 		// Create pod power entry with node zones
 		pod := newPod(p, newSnapshot.Node.Zones)
 
-		// Calculate CPU time ratio for this pod
+		// Totals carry over from the previous snapshot. A new pod starts from zero.
+		var prevZones ZoneUsageMap
+		if prevPod := prev.Pods[id]; prevPod != nil {
+			pod.GPUEnergyTotal = prevPod.GPUEnergyTotal
+			prevZones = prevPod.Zones
+		}
 
 		// For each zone in the node, calculate pod's share
 		for zone, nodeZoneUsage := range newSnapshot.Node.Zones {
-			// Skip zones with zero power to avoid division by zero
-			if nodeZoneUsage.Power == 0 || nodeZoneUsage.activeEnergy == 0 || nodeCPUTimeDelta == 0 {
-				continue
-			}
-
-			cpuTimeRatio := p.CPUTimeDelta / nodeCPUTimeDelta
-			// Calculate pod's share of this zone's power and energy
-			activeEnergy := Energy(float64(nodeZoneUsage.activeEnergy) * cpuTimeRatio)
-			absoluteEnergy := activeEnergy
-
-			// If we have previous data for this pod and zone, add to absolute energy
-			if prev, exists := prev.Pods[id]; exists {
-				if prevUsage, hasZone := prev.Zones[zone]; hasZone {
-					absoluteEnergy += prevUsage.EnergyTotal
-				}
-			}
-			pod.Zones[zone] = Usage{
-				EnergyTotal: absoluteEnergy,
-				Power:       Power(cpuTimeRatio * float64(nodeZoneUsage.ActivePower)),
-			}
+			pod.Zones[zone] = attributeZone(nodeZoneUsage, prevZones[zone].EnergyTotal, p.CPUTimeDelta, nodeCPUTimeDelta)
 		}
 
 		podMap[id] = pod
 	}
 
-	// Aggregate GPU power and energy from containers into pods
-	for _, container := range newSnapshot.Containers {
+	// Keep the pod total and add GPU energy accumulated since the last sample.
+	for id, container := range newSnapshot.Containers {
 		if container.PodID == "" {
 			continue
 		}
 		if pod, ok := podMap[container.PodID]; ok {
 			pod.GPUPower += container.GPUPower
-			pod.GPUEnergyTotal += container.GPUEnergyTotal
+			energy := container.GPUEnergyTotal
+			// A container that was not on a pod yet contributes its full total once.
+			if prevContainer := prev.Containers[id]; prevContainer != nil && prevContainer.PodID != "" {
+				energy -= min(energy, prevContainer.GPUEnergyTotal)
+			}
+			pod.GPUEnergyTotal += energy
+		}
+	}
+
+	// Containers that terminated on this collection are gone from the running ones, so their
+	// GPU power read after exit is added here.
+	for id, tail := range newSnapshot.gpuTailByPod {
+		if pod, ok := podMap[id]; ok {
+			pod.GPUPower += tail.power
+			pod.GPUEnergyTotal += tail.energy
 		}
 	}
 

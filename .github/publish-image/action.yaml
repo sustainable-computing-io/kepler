@@ -18,14 +18,14 @@ runs:
   using: composite
   steps:
     - name: Checkout source
-      uses: actions/checkout@v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         # NOTE: setting fetch-depth to 0 to retrieve the entire history
         # instead of a shallow -clone so that all tags are fetched as well.
         # This is necessary for computing the VERSION using `git describe`
         fetch-depth: 0
 
-    - uses: actions/setup-go@main
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version-file: go.mod
         check-latest: true
@@ -33,7 +33,7 @@ runs:
 
     - name: Login to Image Registry
       if: "!startsWith(inputs.registry, 'localhost')"
-      uses: docker/login-action@v2
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
       with:
         registry: ${{ inputs.registry }}
         username: ${{ inputs.username }}
@@ -46,7 +46,7 @@ runs:
     - name: Build Image
       shell: bash
       run: |
-        make image
+        make image-multi
       env:
         IMG_BASE: ${{ inputs.registry }}
         ADDITIONAL_TAGS: ${{ inputs.additional_tags }}
@@ -55,7 +55,7 @@ runs:
       shell: bash
       if: "!startsWith(inputs.registry, 'localhost')"
       run: |
-        make push
+        make push-multi
       env:
         IMG_BASE: ${{ inputs.registry }}
         ADDITIONAL_TAGS: ${{ inputs.additional_tags }}
