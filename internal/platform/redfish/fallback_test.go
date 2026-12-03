@@ -60,6 +60,21 @@ func TestPowerReaderFallbackToPowerAPI(t *testing.T) {
 			powerSubsystemCalls: true, // Should try PowerSubsystem first
 			powerCalls:          true, // Then fallback to Power API
 		},
+	}, {
+		name: "MissingPowerSupplyMetrics - Should fallback to Power API",
+		config: testutil.ServerConfig{
+			Username:   "admin",
+			Password:   "password",
+			PowerWatts: 175.0,
+			EnableAuth: true,
+			ForceError: testutil.ErrorMissingPowerSupplyMetrics, // PowerSupplyMetrics returns 404
+		},
+		expect: expectation{
+			sourceType:          PowerControlSource,
+			logMessage:          "Successfully collected power readings via Power API (deprecated)",
+			powerSubsystemCalls: true, // Should try PowerSubsystem first
+			powerCalls:          true, // Then fallback to Power API
+		},
 	}}
 
 	for _, tc := range tt {

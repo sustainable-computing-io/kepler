@@ -364,8 +364,21 @@ func (pr *PowerReader) readPowerSubsystem(chassis *schemas.Chassis) ([]Reading, 
 	// Collect all power supply readings for this chassis
 	var readings []Reading
 	for j, powerSupply := range powerSupplies {
-		// Skip power supplies with zero power output
-		if gofish.Deref(powerSupply.PowerOutputWatts) == 0 {
+		// PowerSupply carries no live readings; they are in its linked
+		// PowerSupplyMetrics resource.
+		metrics, err := powerSupply.Metrics()
+		if err != nil {
+			return nil, fmt.Errorf("failed to get metrics for power supply %s: %w", powerSupply.ID, err)
+		}
+
+		if metrics == nil {
+			pr.logger.Debug("Power supply has no metrics",
+				"chassis_id", chassis.ID, "power_supply_index", j, "member_id", powerSupply.ID)
+			continue
+		}
+
+		outputWatts := gofish.Deref(metrics.OutputPowerWatts.Reading)
+		if outputWatts == 0 {
 			pr.logger.Debug("Power output reading is zero for power supply",
 				"chassis_id", chassis.ID, "power_supply_index", j, "member_id", powerSupply.ID)
 			continue
@@ -375,7 +388,7 @@ func (pr *PowerReader) readPowerSubsystem(chassis *schemas.Chassis) ([]Reading, 
 			SourceID:   powerSupply.ID,
 			SourceName: powerSupply.Name,
 			SourceType: PowerSupplySource,
-			Power:      Power(gofish.Deref(powerSupply.PowerOutputWatts)) * device.Watt,
+			Power:      Power(outputWatts) * device.Watt,
 		}
 
 		readings = append(readings, reading)
@@ -386,9 +399,8 @@ func (pr *PowerReader) readPowerSubsystem(chassis *schemas.Chassis) ([]Reading, 
 			"power_supply_index", j,
 			"member_id", powerSupply.ID,
 			"name", powerSupply.Name,
-			"power_output_watts", powerSupply.PowerOutputWatts,
-			"power_input_watts", powerSupply.PowerInputWatts,
-			"efficiency_percent", powerSupply.EfficiencyPercent)
+			"power_output_watts", outputWatts,
+			"power_input_watts", gofish.Deref(metrics.InputPowerWatts.Reading))
 	}
 
 	if len(readings) == 0 {
