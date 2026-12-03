@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -211,12 +212,74 @@ func TestDCGMExporterBackend_cacheExpiry(t *testing.T) {
 	assert.Equal(t, initCalls+2, callCount, "should refetch after cache expiry")
 }
 
+func TestDCGMExporterBackend_SetMetricsCacheTTL(t *testing.T) {
+	t.Run("custom TTL controls expiry", func(t *testing.T) {
+		callCount := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			callCount++
+			_, _ = fmt.Fprint(w, sampleDCGMMetrics)
+		}))
+		defer server.Close()
+
+		ctx := context.Background()
+		backend := NewDCGMExporterBackend(slog.Default())
+		backend.SetEndpoint(server.URL)
+		backend.SetMetricsCacheTTL(100 * time.Millisecond)
+
+		err := backend.Init(ctx)
+		require.NoError(t, err)
+		initCalls := callCount
+
+		_, err = backend.GetMIGInstanceActivity(ctx, 0, 1)
+		require.NoError(t, err)
+		assert.Equal(t, initCalls+1, callCount)
+
+		_, err = backend.GetMIGInstanceActivity(ctx, 0, 2)
+		require.NoError(t, err)
+		assert.Equal(t, initCalls+1, callCount, "should use the configured cache")
+
+		backend.mu.Lock()
+		backend.cachedMetrics.timestamp = time.Now().Add(-150 * time.Millisecond)
+		backend.mu.Unlock()
+
+		_, err = backend.GetMIGInstanceActivity(ctx, 0, 1)
+		require.NoError(t, err)
+		assert.Equal(t, initCalls+2, callCount, "should refetch after configured cache expiry")
+	})
+
+	t.Run("zero disables cache", func(t *testing.T) {
+		callCount := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			callCount++
+			_, _ = fmt.Fprint(w, sampleDCGMMetrics)
+		}))
+		defer server.Close()
+
+		ctx := context.Background()
+		backend := NewDCGMExporterBackend(slog.Default())
+		backend.SetEndpoint(server.URL)
+		backend.SetMetricsCacheTTL(0)
+
+		err := backend.Init(ctx)
+		require.NoError(t, err)
+		initCalls := callCount
+
+		_, err = backend.GetMIGInstanceActivity(ctx, 0, 1)
+		require.NoError(t, err)
+		_, err = backend.GetMIGInstanceActivity(ctx, 0, 2)
+		require.NoError(t, err)
+
+		assert.Equal(t, initCalls+2, callCount, "should fetch on every query when cache is disabled")
+	})
+}
+
 func TestNewDCGMExporterBackend(t *testing.T) {
 	t.Run("with nil logger", func(t *testing.T) {
 		backend := NewDCGMExporterBackend(nil)
 		assert.NotNil(t, backend)
 		assert.NotNil(t, backend.logger)
 		assert.NotNil(t, backend.client)
+		assert.Equal(t, 2*time.Second, backend.metricsCacheTTL)
 	})
 
 	t.Run("with logger", func(t *testing.T) {
@@ -287,12 +350,32 @@ func TestDCGMExporterBackend_Init_errors(t *testing.T) {
 
 	t.Run("all endpoints fail", func(t *testing.T) {
 		backend := NewDCGMExporterBackend(slog.Default())
-		backend.discoverEndpoint = func() string { return "" }
+		backend.discoverEndpoint = func(context.Context) string { return "" }
 		backend.fallbackEndpoints = []string{"http://127.0.0.1:1/metrics"}
 
 		err := backend.Init(ctx)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "no reachable dcgm-exporter endpoint found")
+		// The underlying cause from testEndpoint must be propagated, not swallowed.
+		assert.Contains(t, err.Error(), "tried 1 fallback endpoints")
+	})
+
+	t.Run("all endpoints fail reports count and cause", func(t *testing.T) {
+		backend := NewDCGMExporterBackend(slog.Default())
+		backend.discoverEndpoint = func(context.Context) string { return "" }
+		backend.fallbackEndpoints = []string{
+			"http://127.0.0.1:1/metrics",
+			"http://127.0.0.1:2/metrics",
+		}
+
+		err := backend.Init(ctx)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "tried 2 fallback endpoints")
+		// Every failed endpoint must be reported, not just the last one, so an
+		// actionable earlier failure isn't hidden behind an unfixable last one.
+		assert.Contains(t, err.Error(), "http://127.0.0.1:1/metrics")
+		assert.Contains(t, err.Error(), "http://127.0.0.1:2/metrics")
+		assert.False(t, backend.IsInitialized())
 	})
 
 	t.Run("discovery succeeds", func(t *testing.T) {
@@ -302,7 +385,7 @@ func TestDCGMExporterBackend_Init_errors(t *testing.T) {
 		defer server.Close()
 
 		backend := NewDCGMExporterBackend(slog.Default())
-		backend.discoverEndpoint = func() string { return server.URL + "/metrics" }
+		backend.discoverEndpoint = func(context.Context) string { return server.URL + "/metrics" }
 
 		err := backend.Init(ctx)
 		assert.NoError(t, err)
@@ -317,7 +400,7 @@ func TestDCGMExporterBackend_Init_errors(t *testing.T) {
 		defer server.Close()
 
 		backend := NewDCGMExporterBackend(slog.Default())
-		backend.discoverEndpoint = func() string { return "http://127.0.0.1:1/metrics" }
+		backend.discoverEndpoint = func(context.Context) string { return "http://127.0.0.1:1/metrics" }
 		backend.fallbackEndpoints = []string{server.URL + "/metrics"}
 
 		err := backend.Init(ctx)
@@ -333,7 +416,7 @@ func TestDCGMExporterBackend_Init_errors(t *testing.T) {
 		defer server.Close()
 
 		backend := NewDCGMExporterBackend(slog.Default())
-		backend.discoverEndpoint = func() string { return "" }
+		backend.discoverEndpoint = func(context.Context) string { return "" }
 		backend.fallbackEndpoints = []string{server.URL + "/metrics"}
 
 		err := backend.Init(ctx)
@@ -464,6 +547,32 @@ func TestParseLabels_edgeCases(t *testing.T) {
 	})
 }
 
+func FuzzParseLabels(f *testing.F) {
+	f.Add(`gpu="0",UUID="GPU-abc-123",GPU_I_ID="1",GPU_I_PROFILE="3g.20gb"`)
+	f.Add(`gpu="0"`)
+	f.Add("")
+	f.Add("\x00")
+	f.Add(`gpu="ゲスト-αβγ-` + strings.Repeat("本", 256) + `"`)
+
+	f.Fuzz(func(t *testing.T, labelsStr string) {
+		labels := parseLabels(labelsStr)
+		if labels == nil {
+			t.Fatal("parseLabels returned nil map")
+		}
+		if labelsStr == "" && len(labels) != 0 {
+			t.Errorf("empty input yielded %v", labels)
+		}
+		for k, v := range labels {
+			if !strings.Contains(labelsStr, k) {
+				t.Errorf("key %q is not a substring of %q", k, labelsStr)
+			}
+			if !strings.Contains(labelsStr, v) {
+				t.Errorf("value %q is not a substring of %q", v, labelsStr)
+			}
+		}
+	})
+}
+
 // dcgmExporterPod creates a pod that looks like a dcgm-exporter pod.
 func dcgmExporterPod(name, namespace, nodeName, podIP string, labels map[string]string, ports ...corev1.ContainerPort) *corev1.Pod {
 	pod := &corev1.Pod{
@@ -501,7 +610,7 @@ func TestDiscoverLocalDCGMExporter(t *testing.T) {
 		backend.kubeClient = client
 		t.Setenv("NODE_NAME", nodeName)
 
-		endpoint := backend.discoverLocalDCGMExporter()
+		endpoint := backend.discoverLocalDCGMExporter(context.Background())
 		assert.Equal(t, "http://10.0.0.1:9400/metrics", endpoint)
 	})
 
@@ -515,7 +624,7 @@ func TestDiscoverLocalDCGMExporter(t *testing.T) {
 		backend.kubeClient = client
 		t.Setenv("NODE_NAME", nodeName)
 
-		endpoint := backend.discoverLocalDCGMExporter()
+		endpoint := backend.discoverLocalDCGMExporter(context.Background())
 		assert.Equal(t, "http://10.0.0.2:9400/metrics", endpoint)
 	})
 
@@ -529,7 +638,7 @@ func TestDiscoverLocalDCGMExporter(t *testing.T) {
 		backend.kubeClient = client
 		t.Setenv("NODE_NAME", nodeName)
 
-		endpoint := backend.discoverLocalDCGMExporter()
+		endpoint := backend.discoverLocalDCGMExporter(context.Background())
 		assert.Equal(t, "http://10.0.0.3:9400/metrics", endpoint)
 	})
 
@@ -546,7 +655,7 @@ func TestDiscoverLocalDCGMExporter(t *testing.T) {
 		backend.kubeClient = client
 		t.Setenv("NODE_NAME", nodeName)
 
-		endpoint := backend.discoverLocalDCGMExporter()
+		endpoint := backend.discoverLocalDCGMExporter(context.Background())
 		assert.Empty(t, endpoint)
 	})
 
@@ -560,7 +669,7 @@ func TestDiscoverLocalDCGMExporter(t *testing.T) {
 		backend.kubeClient = client
 		t.Setenv("NODE_NAME", nodeName)
 
-		endpoint := backend.discoverLocalDCGMExporter()
+		endpoint := backend.discoverLocalDCGMExporter(context.Background())
 		assert.Empty(t, endpoint)
 	})
 
@@ -574,7 +683,7 @@ func TestDiscoverLocalDCGMExporter(t *testing.T) {
 		backend.kubeClient = client
 		t.Setenv("NODE_NAME", nodeName)
 
-		endpoint := backend.discoverLocalDCGMExporter()
+		endpoint := backend.discoverLocalDCGMExporter(context.Background())
 		assert.Empty(t, endpoint)
 	})
 
@@ -582,7 +691,7 @@ func TestDiscoverLocalDCGMExporter(t *testing.T) {
 		backend := NewDCGMExporterBackend(slog.Default())
 		t.Setenv("NODE_NAME", "")
 
-		endpoint := backend.discoverLocalDCGMExporter()
+		endpoint := backend.discoverLocalDCGMExporter(context.Background())
 		assert.Empty(t, endpoint)
 	})
 
@@ -599,7 +708,7 @@ func TestDiscoverLocalDCGMExporter(t *testing.T) {
 		backend.kubeClient = client
 		t.Setenv("NODE_NAME", nodeName)
 
-		endpoint := backend.discoverLocalDCGMExporter()
+		endpoint := backend.discoverLocalDCGMExporter(context.Background())
 		assert.Equal(t, "http://10.0.0.10:9400/metrics", endpoint)
 	})
 
@@ -614,7 +723,7 @@ func TestDiscoverLocalDCGMExporter(t *testing.T) {
 		backend.kubeClient = client
 		t.Setenv("NODE_NAME", nodeName)
 
-		endpoint := backend.discoverLocalDCGMExporter()
+		endpoint := backend.discoverLocalDCGMExporter(context.Background())
 		assert.Equal(t, "http://10.0.0.20:9500/metrics", endpoint)
 	})
 
@@ -629,7 +738,7 @@ func TestDiscoverLocalDCGMExporter(t *testing.T) {
 		backend.kubeClient = client
 		t.Setenv("NODE_NAME", nodeName)
 
-		endpoint := backend.discoverLocalDCGMExporter()
+		endpoint := backend.discoverLocalDCGMExporter(context.Background())
 		assert.Equal(t, "http://10.0.0.21:8080/metrics", endpoint)
 	})
 
@@ -643,7 +752,7 @@ func TestDiscoverLocalDCGMExporter(t *testing.T) {
 		backend.kubeClient = client
 		t.Setenv("NODE_NAME", nodeName)
 
-		endpoint := backend.discoverLocalDCGMExporter()
+		endpoint := backend.discoverLocalDCGMExporter(context.Background())
 		assert.Equal(t, "http://10.0.0.22:9400/metrics", endpoint)
 	})
 }
@@ -724,7 +833,7 @@ func TestDCGMExporterBackend_Init_discoveryPriority(t *testing.T) {
 		defer server.Close()
 
 		backend := NewDCGMExporterBackend(slog.Default())
-		backend.discoverEndpoint = func() string { return server.URL + "/metrics" }
+		backend.discoverEndpoint = func(context.Context) string { return server.URL + "/metrics" }
 		// Set fallbacks to unreachable — should never be tried
 		backend.fallbackEndpoints = []string{"http://127.0.0.1:1/metrics"}
 
@@ -740,7 +849,7 @@ func TestDCGMExporterBackend_Init_discoveryPriority(t *testing.T) {
 		defer server.Close()
 
 		backend := NewDCGMExporterBackend(slog.Default())
-		backend.discoverEndpoint = func() string { return "" } // K8s discovery fails
+		backend.discoverEndpoint = func(context.Context) string { return "" } // K8s discovery fails
 		backend.fallbackEndpoints = []string{
 			server.URL + "/metrics", // simulates localhost:9400
 			"http://127.0.0.1:1/metrics",
@@ -758,7 +867,7 @@ func TestDCGMExporterBackend_Init_discoveryPriority(t *testing.T) {
 		defer server.Close()
 
 		backend := NewDCGMExporterBackend(slog.Default())
-		backend.discoverEndpoint = func() string { return "" }
+		backend.discoverEndpoint = func(context.Context) string { return "" }
 		backend.fallbackEndpoints = []string{
 			"http://127.0.0.1:1/metrics", // localhost fails
 			server.URL + "/metrics",      // ClusterIP succeeds
@@ -771,7 +880,7 @@ func TestDCGMExporterBackend_Init_discoveryPriority(t *testing.T) {
 
 	t.Run("all 3 priorities fail", func(t *testing.T) {
 		backend := NewDCGMExporterBackend(slog.Default())
-		backend.discoverEndpoint = func() string { return "" }
+		backend.discoverEndpoint = func(context.Context) string { return "" }
 		backend.fallbackEndpoints = []string{
 			"http://127.0.0.1:1/metrics",
 			"http://127.0.0.1:2/metrics",
@@ -789,7 +898,7 @@ func TestDCGMExporterBackend_Init_discoveryPriority(t *testing.T) {
 		defer server.Close()
 
 		backend := NewDCGMExporterBackend(slog.Default())
-		backend.discoverEndpoint = func() string { return "http://127.0.0.1:1/metrics" }
+		backend.discoverEndpoint = func(context.Context) string { return "http://127.0.0.1:1/metrics" }
 		backend.fallbackEndpoints = []string{server.URL + "/metrics"}
 
 		err := backend.Init(context.Background())
@@ -869,6 +978,185 @@ func TestDCGMExporterBackend_CircuitBreaker(t *testing.T) {
 		assert.Equal(t, 0.75, activity)
 		assert.True(t, backend.IsInitialized(), "should be re-initialized")
 		assert.Equal(t, 0, backend.consecutiveFailures)
+	})
+
+	t.Run("re-init discovers the endpoint again", func(t *testing.T) {
+		oldServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprint(w, sampleDCGMMetrics)
+		}))
+		newServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprint(w, sampleDCGMMetrics)
+		}))
+		defer newServer.Close()
+
+		ctx := context.Background()
+		backend := NewDCGMExporterBackend(slog.Default())
+		discovered := oldServer.URL + "/metrics"
+		backend.discoverEndpoint = func(context.Context) string { return discovered }
+		backend.fallbackEndpoints = nil
+		require.NoError(t, backend.Init(ctx))
+
+		// dcgm-exporter pod is recreated with a new IP and the breaker trips
+		oldServer.Close()
+		discovered = newServer.URL + "/metrics"
+		backend.initialized = false
+		backend.circuitOpenTime = time.Now().Add(-reInitInterval - time.Second)
+
+		activity, err := backend.GetMIGInstanceActivity(ctx, 0, 1)
+		require.NoError(t, err)
+		assert.Equal(t, 0.75, activity)
+		assert.Equal(t, newServer.URL+"/metrics", backend.endpoint)
+	})
+
+	t.Run("re-init keeps a configured endpoint", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprint(w, sampleDCGMMetrics)
+		}))
+		defer server.Close()
+
+		ctx := context.Background()
+		backend := NewDCGMExporterBackend(slog.Default())
+		backend.SetEndpoint("http://127.0.0.1:1")
+		backend.discoverEndpoint = func(context.Context) string { return server.URL + "/metrics" }
+		backend.initialized = false
+		backend.circuitOpenTime = time.Now().Add(-reInitInterval - time.Second)
+
+		_, err := backend.GetMIGInstanceActivity(ctx, 0, 1)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "re-init failed")
+		assert.Equal(t, "http://127.0.0.1:1/metrics", backend.endpoint)
+	})
+
+	t.Run("re-init is bounded as a whole", func(t *testing.T) {
+		// Every endpoint hangs until the request is cancelled
+		release := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		defer server.Close()
+		defer close(release)
+
+		ctx := context.Background()
+		backend := NewDCGMExporterBackend(slog.Default())
+		backend.reInitTimeout = 200 * time.Millisecond
+		backend.discoverEndpoint = func(ctx context.Context) string {
+			_, hasDeadline := ctx.Deadline()
+			assert.True(t, hasDeadline, "discovery should share the re-init deadline")
+			return server.URL + "/discovered"
+		}
+		backend.fallbackEndpoints = []string{server.URL + "/localhost", server.URL + "/service"}
+		backend.initialized = false
+		backend.circuitOpenTime = time.Now().Add(-reInitInterval - time.Second)
+
+		start := time.Now()
+		_, err := backend.GetMIGInstanceActivity(ctx, 0, 1)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "re-init failed")
+		// Without the shared deadline each of the 3 probes waits for the 5s
+		// client timeout
+		assert.Less(t, time.Since(start), 2*time.Second)
+		assert.False(t, backend.IsInitialized())
+	})
+
+	t.Run("re-init fetch shares the deadline", func(t *testing.T) {
+		// The probe is answered, then every metrics request hangs until it
+		// is cancelled
+		var requests atomic.Int32
+		release := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if requests.Add(1) == 1 {
+				_, _ = fmt.Fprint(w, sampleDCGMMetrics)
+				return
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		defer server.Close()
+		defer close(release)
+
+		ctx := context.Background()
+		backend := NewDCGMExporterBackend(slog.Default())
+		backend.reInitTimeout = 200 * time.Millisecond
+		backend.SetEndpoint(server.URL)
+		backend.initialized = false
+		backend.circuitOpenTime = time.Now().Add(-reInitInterval - time.Second)
+
+		start := time.Now()
+		_, err := backend.GetMIGInstanceActivity(ctx, 0, 1)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "re-init failed")
+		// Without the shared deadline the fetch waits for the 5s client timeout
+		assert.Less(t, time.Since(start), 2*time.Second)
+		// The circuit opens again, so callers fall back instead of sending
+		// more requests
+		assert.False(t, backend.IsInitialized())
+		assert.Less(t, time.Since(backend.circuitOpenTime), time.Second)
+
+		_, err = backend.GetMIGInstanceActivity(ctx, 0, 1)
+		assert.ErrorContains(t, err, "circuit breaker open")
+		assert.Equal(t, int32(2), requests.Load())
+	})
+
+	t.Run("re-init probes the static fallback before discovery", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprint(w, sampleDCGMMetrics)
+		}))
+		defer server.Close()
+
+		ctx := context.Background()
+		backend := NewDCGMExporterBackend(slog.Default())
+		backend.reInitTimeout = 200 * time.Millisecond
+		backend.discoverEndpoint = func(context.Context) string { return "" }
+		backend.fallbackEndpoints = []string{server.URL + "/metrics"}
+		require.NoError(t, backend.Init(ctx))
+
+		// The Kubernetes API now hangs until the deadline, and the breaker trips
+		var discoveries atomic.Int32
+		backend.discoverEndpoint = func(ctx context.Context) string {
+			discoveries.Add(1)
+			<-ctx.Done()
+			return ""
+		}
+		backend.initialized = false
+		backend.circuitOpenTime = time.Now().Add(-reInitInterval - time.Second)
+
+		activity, err := backend.GetMIGInstanceActivity(ctx, 0, 1)
+		require.NoError(t, err)
+		assert.Equal(t, 0.75, activity)
+		assert.True(t, backend.IsInitialized())
+		assert.Equal(t, server.URL+"/metrics", backend.endpoint)
+		assert.Zero(t, discoveries.Load(), "a working static fallback needs no discovery")
+	})
+
+	t.Run("re-init discovers again when the static fallback is down", func(t *testing.T) {
+		fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprint(w, sampleDCGMMetrics)
+		}))
+		pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprint(w, sampleDCGMMetrics)
+		}))
+		defer pod.Close()
+
+		ctx := context.Background()
+		backend := NewDCGMExporterBackend(slog.Default())
+		backend.discoverEndpoint = func(context.Context) string { return "" }
+		backend.fallbackEndpoints = []string{fallback.URL + "/metrics"}
+		require.NoError(t, backend.Init(ctx))
+
+		fallback.Close()
+		backend.discoverEndpoint = func(context.Context) string { return pod.URL + "/metrics" }
+		backend.initialized = false
+		backend.circuitOpenTime = time.Now().Add(-reInitInterval - time.Second)
+
+		activity, err := backend.GetMIGInstanceActivity(ctx, 0, 1)
+		require.NoError(t, err)
+		assert.Equal(t, 0.75, activity)
+		assert.Equal(t, pod.URL+"/metrics", backend.endpoint)
 	})
 
 	t.Run("no re-init before interval", func(t *testing.T) {

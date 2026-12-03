@@ -11,11 +11,13 @@ import (
 	"syscall"
 
 	"github.com/alecthomas/kingpin/v2"
+	"k8s.io/utils/ptr"
 
 	"github.com/sustainable-computing-io/kepler/config"
 	"github.com/sustainable-computing-io/kepler/internal/device"
 	"github.com/sustainable-computing-io/kepler/internal/device/gpu"
-	_ "github.com/sustainable-computing-io/kepler/internal/device/gpu/nvidia" // Register NVIDIA backend
+	"github.com/sustainable-computing-io/kepler/internal/device/gpu/nvidia"
+	"github.com/sustainable-computing-io/kepler/internal/device/gpu/nvidia/fakeworkload"
 	"github.com/sustainable-computing-io/kepler/internal/exporter/prometheus"
 	"github.com/sustainable-computing-io/kepler/internal/exporter/stdout"
 	"github.com/sustainable-computing-io/kepler/internal/k8s/pod"
@@ -26,6 +28,12 @@ import (
 	"github.com/sustainable-computing-io/kepler/internal/server"
 	"github.com/sustainable-computing-io/kepler/internal/service"
 	"github.com/sustainable-computing-io/kepler/internal/version"
+)
+
+const (
+	fakeGPUIdlePower            = 40 * device.Watt
+	fakeGPULoadPower            = 225 * device.Watt
+	keplerFakeGPUWorkloadDirEnv = "KEPLER_FAKE_GPU_WORKLOAD_DIR"
 )
 
 func main() {
@@ -44,6 +52,9 @@ func main() {
 
 	logVersionInfo(logger)
 	printConfigInfo(logger, cfg)
+
+	cfg.ApplyCpuMeterDeprecations(logger)
+	cfg.LogUnknownFields(logger)
 
 	services, err := createServices(logger, cfg)
 	if err != nil {
@@ -127,7 +138,7 @@ Configuration
 
 func createServices(logger *slog.Logger, cfg *config.Config) ([]service.Service, error) {
 	logger.Debug("Creating all services")
-	cpuPowerMeter, err := createCPUMeter(logger, cfg)
+	cpuPowerMeter, err := device.CreateCPUMeter(logger, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create CPU power meter: %w", err)
 	}
@@ -155,6 +166,15 @@ func createServices(logger *slog.Logger, cfg *config.Config) ([]service.Service,
 		}
 	}
 
+	// Inject configured DCGM metrics cache TTL for MIG power attribution
+	if cfg.Experimental != nil && cfg.Experimental.GPU.MetricsCacheTTL != nil {
+		for _, m := range gpuMeters {
+			if c, ok := m.(gpu.DCGMMetricsCacheTTLConfigurable); ok {
+				c.SetDCGMMetricsCacheTTL(*cfg.Experimental.GPU.MetricsCacheTTL)
+			}
+		}
+	}
+
 	var services []service.Service
 
 	var podInformer pod.Informer
@@ -162,11 +182,27 @@ func createServices(logger *slog.Logger, cfg *config.Config) ([]service.Service,
 		podInformer = createPodInformer(cfg, logger)
 		services = append(services, podInformer)
 	}
-	resourceInformer, err := resource.NewInformer(
+	resourceOpts := []resource.OptionFn{
 		resource.WithLogger(logger),
 		resource.WithProcFSPath(cfg.Host.ProcFS),
 		resource.WithPodInformer(podInformer),
-	)
+	}
+	if podInformer != nil && cfg.Kube.PodName != "" {
+		// "/" only means kepler's own cgroup in a private cgroup namespace; in the host
+		// namespace it is the host root cgroup, and its processes are not kepler's
+		if private, err := resource.InPrivateCgroupNamespace(resource.SelfCgroupFile); err != nil {
+			logger.Warn("Not attributing kepler's own processes to its container", "error", err)
+		} else if !private {
+			logger.Info("Kepler runs in the host cgroup namespace, its processes are attributed through their cgroup path")
+		} else {
+			resourceOpts = append(resourceOpts, resource.WithSelfContainer(resource.SelfContainer{
+				Namespace:     cfg.Kube.PodNamespace,
+				PodName:       cfg.Kube.PodName,
+				ContainerName: cfg.Kube.ContainerName,
+			}))
+		}
+	}
+	resourceInformer, err := resource.NewInformer(resourceOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create resource informer: %w", err)
 	}
@@ -236,9 +272,15 @@ func createServices(logger *slog.Logger, cfg *config.Config) ([]service.Service,
 
 	// Add stdout exporter if enabled
 	if cfg.IsFeatureEnabled(config.StdoutFeature) {
-		stdoutExporter := stdout.NewExporter(pm, stdout.WithLogger(logger))
+		stdoutExporter := stdout.NewExporter(pm,
+			stdout.WithLogger(logger),
+			stdout.WithInterval(cfg.Exporter.Stdout.Interval),
+		)
 		services = append(services, stdoutExporter)
 	}
+
+	// created last so that it observes every other service
+	services = append(services, server.NewProbe(logger, apiServer, services))
 
 	return services, nil
 }
@@ -309,83 +351,14 @@ func createPrometheusExporter(
 	return promExporter, nil
 }
 
-func createCPUMeter(logger *slog.Logger, cfg *config.Config) (device.CPUPowerMeter, error) {
-	// If fake meter is explicitly enabled, use it directly
-	if fake := cfg.Dev.FakeCpuMeter; *fake.Enabled {
-		return device.NewFakeCPUMeter(fake.Zones, device.WithFakeLogger(logger))
-	}
-
-	// If hwmon is explicitly enabled, use it directly
-	if cfg.IsFeatureEnabled(config.ExperimentalHwmonFeature) {
-		logger.Info("hwmon explicitly enabled via config")
-		return createHwmonMeter(logger, cfg)
-	}
-
-	// Try RAPL first (default logic -> attempt RAPL, then attempt HWMON)
-	if len(cfg.Rapl.Zones) > 0 {
-		logger.Info("rapl zones are filtered", "zones-enabled", cfg.Rapl.Zones)
-	}
-
-	raplMeter, err := device.NewCPUPowerMeter(
-		cfg.Host.SysFS,
-		device.WithRaplLogger(logger),
-		device.WithZoneFilter(cfg.Rapl.Zones),
-	)
-	if err != nil {
-		logger.Warn("RAPL not available, falling back to hwmon", "error", err)
-		return createHwmonMeter(logger, cfg)
-	}
-
-	// Verify RAPL can actually read energy data
-	if initErr := raplMeter.Init(); initErr != nil {
-		logger.Warn("RAPL initialization failed, falling back to hwmon", "error", initErr)
-		return createHwmonMeter(logger, cfg)
-	}
-
-	logger.Info("using RAPL power meter")
-	return raplMeter, nil
-}
-
-func createHwmonMeter(logger *slog.Logger, cfg *config.Config) (device.CPUPowerMeter, error) {
-	var hwmonZones []string
-	var chipRules []device.ConfigChipRule
-
-	if cfg.Experimental != nil {
-		hwmon := cfg.Experimental.Hwmon
-
-		if len(hwmon.Zones) > 0 {
-			logger.Info("hwmon zones are filtered", "zones-enabled", hwmon.Zones)
-			hwmonZones = hwmon.Zones
-		}
-
-		for _, cr := range hwmon.ChipRules {
-			chipRules = append(chipRules, device.ConfigChipRule{
-				Name:         cr.Name,
-				Pairings:     cr.Pairings,
-				SkipVoltages: cr.SkipVoltages,
-				SkipCurrents: cr.SkipCurrents,
-				UseSameIndex: cr.UseSameIndex,
-			})
-		}
-
-		if len(chipRules) > 0 {
-			logger.Info("hwmon chip rules configured", "count", len(chipRules))
-		}
-	}
-
-	logger.Info("using hwmon power meter")
-	return device.NewHwmonPowerMeter(
-		cfg.Host.SysFS,
-		device.WithHwmonLogger(logger),
-		device.WithHwmonZoneFilter(hwmonZones),
-		device.WithHwmonChipRules(chipRules),
-	)
-}
-
 // createGPUMeters discovers and initializes GPU power meters for all vendors.
 // Uses the registry pattern to support multiple GPU vendors (NVIDIA, AMD, Intel).
 // Returns empty slice if GPU is not enabled or no GPUs are available (soft-fail).
 func createGPUMeters(logger *slog.Logger, cfg *config.Config) []gpu.GPUPowerMeter {
+	if fake := cfg.Dev.FakeGPUMeter; ptr.Deref(fake.Enabled, false) {
+		return createFakeGPUMeter(logger, fake.DeviceCount, fake.SharingMode, cfg.Host.ProcFS)
+	}
+
 	if !cfg.IsFeatureEnabled(config.ExperimentalGPUFeature) {
 		return nil
 	}
@@ -405,4 +378,68 @@ func createGPUMeters(logger *slog.Logger, cfg *config.Config) []gpu.GPUPowerMete
 	}
 
 	return meters
+}
+
+// createFakeGPUMeter creates a GPU meter backed by FakeNVMLBackend for
+// development and testing. Not for production use.
+func createFakeGPUMeter(logger *slog.Logger, deviceCount int, sharingMode, procfsPath string) []gpu.GPUPowerMeter {
+	if deviceCount <= 0 {
+		logger.Error("invalid fake GPU device count", "deviceCount", deviceCount)
+		return nil
+	}
+
+	var mode nvidia.ComputeMode
+	switch sharingMode {
+	case "exclusive":
+		mode = nvidia.ComputeModeExclusiveProcess
+	case "time-slicing":
+		mode = nvidia.ComputeModeDefault
+	default:
+		logger.Error("invalid fake GPU sharing mode", "sharingMode", sharingMode)
+		return nil
+	}
+
+	logger.Warn("using FAKE NVML backend (dev/testing mode)",
+		"deviceCount", deviceCount,
+		"sharingMode", sharingMode)
+
+	devices := make([]*nvidia.FakeNVMLDevice, deviceCount)
+	for i := range devices {
+		devices[i] = &nvidia.FakeNVMLDevice{
+			Idx:         i,
+			DeviceUUID:  fmt.Sprintf("FAKE-GPU-%04d", i),
+			DeviceName:  "Fake NVIDIA GPU",
+			DevicePower: fakeGPUIdlePower,
+			IdlePower:   fakeGPUIdlePower,
+			LoadPower:   fakeGPULoadPower,
+			Mode:        mode,
+		}
+	}
+	devices[0].UtilizationTemplate = []gpu.ProcessUtilization{
+		{ComputeUtil: 80},
+		{ComputeUtil: 20},
+	}
+	finder, err := fakeworkload.New(procfsPath, os.Getenv(keplerFakeGPUWorkloadDirEnv))
+	if err != nil {
+		logger.Error("failed to create fake GPU process finder", "procfs", procfsPath, "error", err)
+	} else {
+		devices[0].PIDSource = finder
+	}
+
+	backend := nvidia.NewFakeNVMLBackend(devices...)
+	collector, err := nvidia.NewGPUPowerCollector(logger, nvidia.WithNVMLBackend(backend))
+	if err != nil {
+		logger.Error("failed to create GPU collector with fake backend", "error", err)
+		return nil
+	}
+
+	// Init must be called before returning, matching the real path (gpu.Discover
+	// calls Init before returning the meter). This ensures Devices() is populated
+	// when the monitor logs GPU meter info during its own Init.
+	if err := collector.Init(); err != nil {
+		logger.Error("failed to initialize fake GPU collector", "error", err)
+		return nil
+	}
+
+	return []gpu.GPUPowerMeter{collector}
 }

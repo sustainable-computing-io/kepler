@@ -87,7 +87,37 @@ sudo ./bin/kepler-e2e.test -test.v -kepler.config=/path/to/config.yaml
 
 # Use a different metrics port
 sudo ./bin/kepler-e2e.test -test.v -kepler.port=9999
+
+# Run the GPU tests against the fake GPU meter instead of a real NVIDIA GPU
+sudo ./bin/kepler-e2e.test -test.v -gpu.fake
+
+# Override the image or the dcgmproftester build used for the GPU load test
+sudo ./bin/kepler-e2e.test -test.v -test.run TestGPU -gpu.load-image=IMAGE -gpu.load-binary=/usr/bin/dcgmproftester13
 ```
+
+### Run the GPU Tests on a Real GPU
+
+By default the GPU tests run against a real NVIDIA GPU and use `test/testdata/e2e-gpu-config.yaml`, unless `-kepler.config` is set; the other tests keep the default config. That config uses the fake CPU meter, so the host does not need RAPL. Cloud GPU VMs usually have none. On a host without an NVIDIA GPU the GPU tests skip; run with `-gpu.fake` to test them against the fake GPU meter instead, which needs RAPL like the other tests.
+
+Prerequisites:
+
+- An NVIDIA GPU with its driver and `nvidia-smi`
+- GPU persistence mode on (`sudo nvidia-smi -pm 1`). With it off, the GPU powers up each time a new Kepler starts and only drops back to idle after a while, so Kepler's idle baseline starts too high
+- Docker set up for GPUs, for the load test. On the CI runner this is `sudo nvidia-ctk runtime configure --runtime=docker --set-as-default` followed by `sudo systemctl restart docker`
+- Root access, as for the other e2e tests
+
+```bash
+make test-e2e
+sudo ./bin/kepler-e2e.test -test.v -test.run TestGPU
+```
+
+On a real GPU, three more tests run:
+
+- `TestGPURealHardware`: the GPU is an NVIDIA device with an NVML UUID, and it draws power
+- `TestGPUPowerMatchesNvidiaSMI`: Kepler's GPU power matches `nvidia-smi` within 5% or 3 W, whichever is larger
+- `TestGPUWorkloadAttribution`: loads the GPU with `dcgmproftester` from NVIDIA's DCGM image and checks that the load's processes and container get the active GPU power. It skips when another process is using a GPU, since the load must be the only GPU process on the host
+
+Kepler's GPU readings can trail the GPU by several seconds, so these tests wait for fresh readings before checking. The load test pulls `nvcr.io/nvidia/cloud-native/dcgm:4.6.1-1-ubuntu24.04`, a few GB, the first time it runs, and picks the `dcgmproftester` build that matches the driver's CUDA version (for example `dcgmproftester13` for CUDA 13). A CUDA 13.0 driver with a GPU older than compute capability 7.5 (Maxwell, Pascal or Volta) gets `dcgmproftester12`, which DCGM requires there.
 
 ## Test Organization
 
@@ -101,6 +131,7 @@ The e2e tests are organized by concern across multiple files:
 | `metrics_test.go`    | Metric format validation: required labels, non-negative values, multiple scrapes       |
 | `invariants_test.go` | Energy conservation laws: Total = Active + Idle, process power attribution             |
 | `workload_test.go`   | Workload detection: stress-ng detection, power changes under load, terminated tracking |
+| `gpu_test.go`        | GPU metrics on a real GPU, or the fake GPU with `-gpu.fake`; GPU load attribution      |
 
 ### Test Configuration
 
@@ -109,7 +140,7 @@ The e2e tests use a dedicated configuration file at `test/testdata/e2e-config.ya
 ```yaml
 monitor:
   interval: 3s              # Collection interval
-  staleness: 10s            # Max data staleness
+  staleness: 500ms          # Max data staleness (keep below interval)
   maxTerminated: 100        # Track up to 100 terminated processes
   minTerminatedEnergyThreshold: 1  # 1 joule minimum for terminated tracking
 ```
@@ -130,12 +161,19 @@ monitor:
 - `kepler_node_cpu_idle_joules_total` / `kepler_node_cpu_idle_watts` - Idle power
 - `kepler_node_cpu_usage_ratio` - CPU utilization (0.0 to 1.0)
 - `kepler_node_cpu_info` - CPU hardware information
+- `kepler_node_gpu_watts` - Total GPU power (a real GPU, or the fake GPU with `-gpu.fake`)
+- `kepler_node_gpu_active_watts` / `kepler_node_gpu_idle_watts` - Active and idle GPU power (under load on a real GPU; with `-gpu.fake`, idle until a stress-ng workload whose cwd matches `KEPLER_FAKE_GPU_WORKLOAD_DIR` is running)
+- `kepler_node_gpu_info` - GPU device information
+
+GPU tests require GPU metrics to be enabled, as in both e2e configurations.
+Custom configurations passed through `-kepler.config` must also enable GPU metrics when running these tests.
 
 ### Process-Level Metrics
 
 - `kepler_process_cpu_joules_total` - Per-process energy
 - `kepler_process_cpu_watts` - Per-process power
 - `kepler_process_cpu_seconds_total` - Per-process CPU time
+- `kepler_process_gpu_watts` / `kepler_container_gpu_watts` - GPU power of a GPU load's process and container (real GPU, or process series on the fake GPU once a stress-ng workload in `KEPLER_FAKE_GPU_WORKLOAD_DIR` is running). Kubernetes container and pod GPU series are covered in the [Kubernetes e2e tests](#kubernetes-e2e-tests) on the fake GPU path.
 
 ### Energy Conservation Invariants
 
@@ -154,12 +192,13 @@ monitor:
 
 ## What Is NOT Covered (and Why)
 
-| Feature                    | Reason Not Tested in Bare-Metal E2E                                      | Where It's Tested                             |
-|----------------------------|--------------------------------------------------------------------------|-----------------------------------------------|
-| VM metrics (`kepler_vm_*`) | Requires libvirt/hypervisor not available in test environment            | Unit tests in `internal/monitor/vm_test.go`   |
-| Redfish platform metrics   | Requires BMC hardware access not available in CI/dev environments        | Unit tests in `internal/platform/redfish/`    |
-| Metrics level filtering    | Low priority; config parsing is unit tested; e2e uses full metrics level | Unit tests in `config/`                       |
-| pprof debug endpoints      | Debug feature with low e2e value                                         | Unit tests in `internal/server/pprof_test.go` |
+| Feature                    | Reason Not Tested in Bare-Metal E2E                                      | Where It's Tested                                            |
+|----------------------------|--------------------------------------------------------------------------|--------------------------------------------------------------|
+| GPU container/pod metrics  | Needs Kubernetes; fake GPU PIDs must belong to a pod                     | Kubernetes e2e `test/e2e-k8s/gpu_test.go` (fake GPU overlay) |
+| VM metrics (`kepler_vm_*`) | Requires libvirt/hypervisor not available in test environment            | Unit tests in `internal/monitor/vm_test.go`                  |
+| Redfish platform metrics   | Requires BMC hardware access not available in CI/dev environments        | Unit tests in `internal/platform/redfish/`                   |
+| Metrics level filtering    | Low priority; config parsing is unit tested; e2e uses full metrics level | Unit tests in `config/`                                      |
+| pprof debug endpoints      | Debug feature with low e2e value                                         | Unit tests in `internal/server/pprof_test.go`                |
 
 > **Note**: Container and Pod metrics are tested in the [Kubernetes E2E tests](#kubernetes-e2e-tests) which run against a real cluster.
 
@@ -177,7 +216,7 @@ E2E tests run automatically on pull requests via GitHub Actions.
 
 ```bash
   make test-e2e
-  sudo ./bin/kepler-e2e.test -test.v -test.timeout=15m
+  sudo ./bin/kepler-e2e.test -test.v -test.timeout=15m -gpu.fake
   ```
 
 ### Why Self-Hosted Runners?
@@ -209,10 +248,14 @@ Kubernetes e2e tests are located in `test/e2e-k8s/` and use the [sigs.k8s.io/e2e
 ```bash
 # Option 1: Local Kind cluster (recommended for development)
 make cluster-up                    # Create Kind cluster
-make image deploy                  # Build and deploy Kepler with default image
+make image deploy \
+  KUSTOMIZE_DIR=manifests/overlays/e2e \
+  KUSTOMIZE_FLAGS=--load-restrictor=LoadRestrictionsNone
 
-# Option 2: Existing cluster with custom image
-make deploy IMG_BASE=your-registry.com/yourorg VERSION=v1.0.0
+# Option 2: Existing cluster with custom image (same overlay; GPU e2e fails closed without it)
+make deploy IMG_BASE=your-registry.com/yourorg VERSION=v1.0.0 \
+  KUSTOMIZE_DIR=manifests/overlays/e2e \
+  KUSTOMIZE_FLAGS=--load-restrictor=LoadRestrictionsNone
 
 # Verify Kepler is running
 kubectl get pods -n kepler
@@ -228,13 +271,13 @@ make test-e2e-k8s
 |----------------------|-----------------------------------------------------------------------|
 | `main_test.go`       | TestMain setup: environment, port-forwarding, namespace management    |
 | `helpers_test.go`    | Test utilities: workload deployment, metric waiting, snapshot helpers |
-| `node_test.go`       | Node-level metrics presence and labels                                |
 | `pod_test.go`        | Pod metrics presence, labels, and non-negative values                 |
 | `container_test.go`  | Container metrics presence, labels, and non-negative values           |
 | `hierarchy_test.go`  | Pod-container hierarchy validation (pod_id linkage)                   |
 | `workload_test.go`   | Workload detection, power attribution, energy accumulation            |
 | `terminated_test.go` | Terminated pod/container tracking                                     |
 | `invariants_test.go` | Power attribution invariants (pod=Σcontainers, container=Σprocesses)  |
+| `gpu_test.go`        | Fake-GPU container and pod GPU series on the Kind overlay             |
 
 ### K8s Test Coverage
 
@@ -242,6 +285,7 @@ make test-e2e-k8s
 
 - `kepler_pod_cpu_watts` / `kepler_pod_cpu_joules_total` - Pod power metrics
 - `kepler_container_cpu_watts` / `kepler_container_cpu_joules_total` - Container power metrics
+- `kepler_container_gpu_watts` / `kepler_container_gpu_joules_total` and `kepler_pod_gpu_watts` / `kepler_pod_gpu_joules_total` - Fake GPU attribution for a stress-ng DaemonSet whose cwd is `KEPLER_FAKE_GPU_WORKLOAD_DIR` (`/fake-gpu-workload`). k8s-bm deploys Kepler with `manifests/overlays/e2e`.
 - Required labels: `pod_name`, `pod_namespace`, `container_name`, `container_id`, etc.
 
 #### K8s-Specific Invariants
@@ -258,9 +302,11 @@ make test-e2e-k8s
 ### Local Development with Kind
 
 ```bash
-# Create Kind cluster and deploy Kepler
+# Create Kind cluster and deploy Kepler with the e2e overlay (fake GPU meter)
 make cluster-up
-make image deploy
+make image deploy \
+  KUSTOMIZE_DIR=manifests/overlays/e2e \
+  KUSTOMIZE_FLAGS=--load-restrictor=LoadRestrictionsNone
 
 # Verify Kepler is running
 kubectl get pods -n kepler -w
@@ -271,6 +317,42 @@ make test-e2e-k8s
 # Cleanup
 make undeploy cluster-down
 ```
+
+### Helm Validation
+
+`hack/test-helm.sh` is used locally and by the Kubernetes CI action. It provides
+chart linting, a fresh installation of the checked-out chart and candidate image,
+and upgrades from the released v0.12.0 chart and image with both default behavior
+and `--reuse-values`. Each deployment case uses its own namespace and shares
+rollout validation, container/pod metrics checks, and `/proc` permission checks.
+The fake CPU meter allows these tests to run without RAPL hardware.
+
+The `lint` command needs no cluster. With no command, the script runs all checks.
+
+```bash
+./hack/test-helm.sh lint
+./hack/test-helm.sh install
+./hack/test-helm.sh upgrade
+./hack/test-helm.sh all
+```
+
+With Docker, Kind, Helm, kubectl, and curl installed, run from the project root:
+
+```bash
+make cluster-up
+make image push IMG_BASE=localhost:5001 VERSION=dev
+./hack/test-helm.sh all
+make cluster-down
+```
+
+The script uses the current kubectl context and honors `KUBECONFIG`. For an
+existing cluster, make the candidate image available to its nodes and set
+`IMG_BASE` and `VERSION` to match. Run `./hack/test-helm.sh --help` for all
+options, including the baseline version and local metrics port.
+
+On exit, the script collects diagnostics and removes its releases, namespaces,
+port-forward process, and temporary files. It refuses to reuse an existing test
+namespace and leaves the cluster running.
 
 ## Troubleshooting
 

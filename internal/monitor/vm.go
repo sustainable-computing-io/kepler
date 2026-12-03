@@ -78,31 +78,15 @@ func (pm *PowerMonitor) calculateVMPower(prev, newSnapshot *Snapshot) error {
 	for id, vm := range vms.Running {
 		newVMInstance := newVM(vm, newSnapshot.Node.Zones)
 
+		// Totals carry over from the previous snapshot. A new VM starts from zero.
+		var prevZones ZoneUsageMap
+		if prevVM := prev.VirtualMachines[id]; prevVM != nil {
+			prevZones = prevVM.Zones
+		}
+
 		// For each zone in the node, calculate VM's share
 		for zone, nodeZoneUsage := range newSnapshot.Node.Zones {
-			// Skip zones with zero power to avoid division by zero
-			if nodeZoneUsage.ActivePower == 0 || nodeZoneUsage.activeEnergy == 0 || nodeCPUTimeDelta == 0 {
-				continue
-			}
-
-			// Calculate VM's share of this zone's power and energy
-			cpuTimeRatio := vm.CPUTimeDelta / nodeCPUTimeDelta
-
-			// Calculate energy delta for this interval
-			activeEnergy := Energy(cpuTimeRatio * float64(nodeZoneUsage.activeEnergy))
-
-			// Calculate absolute energy based on previous data
-			absoluteEnergy := activeEnergy
-			if prev, exists := prev.VirtualMachines[id]; exists {
-				if prevUsage, hasZone := prev.Zones[zone]; hasZone {
-					absoluteEnergy += prevUsage.EnergyTotal
-				}
-			}
-
-			newVMInstance.Zones[zone] = Usage{
-				Power:       Power(cpuTimeRatio * nodeZoneUsage.ActivePower.MicroWatts()),
-				EnergyTotal: absoluteEnergy,
-			}
+			newVMInstance.Zones[zone] = attributeZone(nodeZoneUsage, prevZones[zone].EnergyTotal, vm.CPUTimeDelta, nodeCPUTimeDelta)
 		}
 
 		vmMap[id] = newVMInstance

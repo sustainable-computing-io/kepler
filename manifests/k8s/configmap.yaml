@@ -19,15 +19,27 @@ data:
       staleness: 500ms
       maxTerminated: 100
       minTerminatedEnergyThreshold: 10
+    cpu:
+      # Ordered preference list of CPU power-meter backends. The first backend
+      # that initializes successfully and reports zones is used.
+      # Built-in backends: rapl, hwmon, fake.
+      preferredMeters: ["rapl", "hwmon"]
     rapl:
       zones: []
     exporter:
       stdout:
         enabled: false
+        interval: 2s # Power table refresh interval; must be greater than zero
       prometheus:
         enabled: true
         debugCollectors:
           - go
+        metricsLevel:
+          - node
+          - process
+          - container
+          - vm
+          - pod
     web:
       configFile: ""
       listenAddresses:
@@ -39,13 +51,20 @@ data:
       enabled: false
       config: ""
       nodeName: ""
+      podName: ""
+      podNamespace: ""
+      containerName: kepler
       podInformer:
         mode: kubelet          # "kubelet" (default) or "apiserver"
         pollInterval: 15s      # Poll interval for kubelet mode (default: 15s)
     dev:
       fake-cpu-meter:
-        enabled: false
+        enabled: false # DEPRECATED: set cpu.preferredMeters: ["fake"] instead. Overrides cpu.preferredMeters and emits a deprecation warning when true.
         zones: []
+      fake-gpu-meter:
+        enabled: false
+        deviceCount: 1
+        sharingMode: time-slicing
     # EXPERIMENTAL FEATURES - These features are experimental and may be unstable
     # and are disabled by default
     experimental:
@@ -56,10 +75,11 @@ data:
           nodeName: ""  # Node name to use (overrides Kubernetes node name and hostname fallback)
           httpTimeout: 5s  # HTTP client timeout for BMC requests (default: 5s)
       hwmon:
-        forceEnabled: false # Force hwmon as the power meter, skipping RAPL auto-detection
+        forceEnabled: false # DEPRECATED: set cpu.preferredMeters: ["hwmon"] instead. Emits a deprecation warning when true.
         zones: [] # List of zones to enable (default enable all)
         chipRules: [] # User-defined chip pairing rules (override/add to hardcoded defaults)
       gpu:
         enabled: false
         idlePower: 0 # GPU idle power in Watts (0 = auto-detect)
         dcgmEndpoint: "" # dcgm-exporter metrics URL for MIG (auto-discovered if empty)
+        metricsCacheTTL: 2s # dcgm-exporter metrics cache TTL for MIG (0s disables cache)

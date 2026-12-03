@@ -213,6 +213,87 @@ func TestProcessPowerCalculation(t *testing.T) {
 		resInformer.AssertExpectations(t)
 	})
 
+	t.Run("calculateProcessPower keeps energy total on an idle interval", func(t *testing.T) {
+		resInformer.ClearExpectations()
+
+		tr := CreateTestResources(createOnly(testNode, testProcesses))
+		procs := tr.Processes
+		resInformer.On("Node").Return(tr.Node, nil).Maybe()
+		resInformer.On("Processes").Return(procs).Once()
+
+		prevSnapshot := NewSnapshot()
+		prevSnapshot.Node = createNodeSnapshot(zones, fakeClock.Now(), 0.5)
+		for _, proc := range procs.Running {
+			prevProc := newProcess(proc, prevSnapshot.Node.Zones)
+			for _, zone := range zones {
+				prevProc.Zones[zone] = Usage{EnergyTotal: 25 * Joule, Power: 5 * Watt}
+			}
+			prevSnapshot.Processes[prevProc.StringID()] = prevProc
+		}
+
+		// No active energy on the node this interval
+		newSnapshot := NewSnapshot()
+		newSnapshot.Node = createNodeSnapshot(zones, fakeClock.Now().Add(time.Second), 0.0)
+
+		err := monitor.calculateProcessPower(prevSnapshot, newSnapshot)
+		require.NoError(t, err)
+
+		require.Len(t, newSnapshot.Processes, len(procs.Running))
+		for id, proc := range newSnapshot.Processes {
+			for _, zone := range zones {
+				usage := proc.Zones[zone]
+				assert.Equal(t, Power(0), usage.Power, "process %s zone %s", id, zone.Name())
+				assert.Equal(t, 25*Joule, usage.EnergyTotal, "process %s zone %s", id, zone.Name())
+			}
+		}
+
+		resInformer.AssertExpectations(t)
+	})
+
+	t.Run("calculateProcessPower does not carry energy to a reused PID on an idle interval", func(t *testing.T) {
+		resInformer.ClearExpectations()
+		t.Cleanup(monitor.terminatedProcessesTracker.Clear)
+
+		tr := CreateTestResources(createOnly(testNode, testProcesses))
+		procs := tr.Processes
+		resInformer.On("Node").Return(tr.Node, nil).Maybe()
+		resInformer.On("Processes").Return(procs).Once()
+
+		// Each PID belonged to an earlier process in the previous snapshot
+		prevSnapshot := NewSnapshot()
+		prevSnapshot.Node = createNodeSnapshot(zones, fakeClock.Now(), 0.5)
+		for _, proc := range procs.Running {
+			prevProc := newProcess(proc, prevSnapshot.Node.Zones)
+			prevProc.StartTime = proc.StartTime + 1
+			for _, zone := range zones {
+				prevProc.Zones[zone] = Usage{EnergyTotal: 25 * Joule, Power: 5 * Watt}
+			}
+			prevSnapshot.Processes[prevProc.StringID()] = prevProc
+		}
+
+		// No active energy on the node this interval
+		newSnapshot := NewSnapshot()
+		newSnapshot.Node = createNodeSnapshot(zones, fakeClock.Now().Add(time.Second), 0.0)
+
+		err := monitor.calculateProcessPower(prevSnapshot, newSnapshot)
+		require.NoError(t, err)
+
+		require.Len(t, newSnapshot.Processes, len(procs.Running))
+		for id, proc := range newSnapshot.Processes {
+			// The earlier process keeps its energy on its terminated record
+			earlier := newSnapshot.TerminatedProcesses[prevSnapshot.Processes[id].lifetimeID()]
+			require.NotNil(t, earlier, "process %s", id)
+			for _, zone := range zones {
+				usage := proc.Zones[zone]
+				assert.Equal(t, Power(0), usage.Power, "process %s zone %s", id, zone.Name())
+				assert.Equal(t, Energy(0), usage.EnergyTotal, "process %s zone %s", id, zone.Name())
+				assert.Equal(t, 25*Joule, earlier.Zones[zone].EnergyTotal, "process %s zone %s", id, zone.Name())
+			}
+		}
+
+		resInformer.AssertExpectations(t)
+	})
+
 	t.Run("calculateProcessPower with no processes", func(t *testing.T) {
 		resInformer.ClearExpectations()
 
@@ -1000,6 +1081,9 @@ func TestProcessPowerWithGPU(t *testing.T) {
 		proc123, exists := newSnapshot.Processes["123"]
 		require.True(t, exists)
 		assert.Equal(t, 50.5, proc123.GPUPower)
+		// Process 123 is not in the previous snapshot, but the interval it is first
+		// seen in still counts, the same as for CPU energy: 50.5W over 1s.
+		assert.Equal(t, Energy(50.5*1.0*float64(Joule)), proc123.GPUEnergyTotal)
 
 		// Verify GPU stats were collected
 		assert.Len(t, newSnapshot.GPUStats, 1)
@@ -1012,6 +1096,7 @@ func TestProcessPowerWithGPU(t *testing.T) {
 		proc456, exists := newSnapshot.Processes["456"]
 		require.True(t, exists)
 		assert.Equal(t, 0.0, proc456.GPUPower)
+		assert.Equal(t, Energy(0), proc456.GPUEnergyTotal)
 	})
 
 	t.Run("calculateProcessPower_GPU_energy_accumulation", func(t *testing.T) {

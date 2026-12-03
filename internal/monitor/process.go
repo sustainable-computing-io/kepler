@@ -6,6 +6,7 @@ package monitor
 import (
 	"fmt"
 
+	"github.com/sustainable-computing-io/kepler/internal/device/gpu"
 	"github.com/sustainable-computing-io/kepler/internal/resource"
 )
 
@@ -86,6 +87,7 @@ func newProcess(proc *resource.Process, zones NodeZoneUsageMap) *Process {
 		Comm:         proc.Comm,
 		Exe:          proc.Exe,
 		Type:         proc.Type,
+		StartTime:    proc.StartTime,
 		CPUTotalTime: proc.CPUTotalTime,
 		Zones:        make(ZoneUsageMap, len(zones)),
 	}
@@ -120,6 +122,8 @@ func (pm *PowerMonitor) calculateProcessPower(prev, newSnapshot *Snapshot) error
 
 	// Get GPU power attribution from all GPU meters
 	gpuPowerByPID := make(map[uint32]float64)
+	// Part of gpuPowerByPID read after the process exited, which goes to the exited process.
+	gpuTailByPID := make(map[uint32]float64)
 	if len(pm.gpuMeters) > 0 {
 		var gpuStats []GPUDeviceStats
 		for _, meter := range pm.gpuMeters {
@@ -134,6 +138,11 @@ func (pm *PowerMonitor) calculateProcessPower(prev, newSnapshot *Snapshot) error
 			// so there's no PID overlap between meters.
 			for pid, watts := range power {
 				gpuPowerByPID[pid] = watts
+			}
+			if reporter, ok := meter.(gpu.TailPowerReporter); ok {
+				for pid, watts := range reporter.GetProcessTailPower() {
+					gpuTailByPID[pid] = watts
+				}
 			}
 
 			// Collect GPU device stats for debugging/monitoring
@@ -168,6 +177,36 @@ func (pm *PowerMonitor) calculateProcessPower(prev, newSnapshot *Snapshot) error
 
 	procs := pm.resources.Processes()
 
+	// PIDs whose tail went to their terminated record, so a running process that reuses the PID
+	// does not get it too.
+	tailGiven := make(map[uint32]bool)
+
+	// freeze adds a process that ended to the terminated tracker.
+	freeze := func(prevProcess *Process, pid uint32) {
+		terminated := prevProcess.Clone()
+
+		// GPU meters attribute the power read on the first collection after a GPU process
+		// exits to that process, since the GPU stays clocked up for a few seconds after it
+		// ends. Add it here, before the tracker freezes the record, even if the PID is
+		// already running again: the meter reports it apart from the new process's power.
+		if gpuPower, hasTail := gpuTailByPID[pid]; hasTail && !tailGiven[pid] {
+			tailGiven[pid] = true
+			terminated.GPUPower = gpuPower
+			var energy Energy
+			timeDelta := newSnapshot.Node.Timestamp.Sub(prev.Node.Timestamp).Seconds()
+			if gpuPower > 0 && timeDelta > 0 {
+				energy = Energy(gpuPower * timeDelta * float64(Joule))
+				terminated.GPUEnergyTotal += energy
+			}
+			// The owning container, and its pod, get the same power and energy.
+			addGPUTail(&newSnapshot.gpuTailByContainer, terminated.ContainerID, gpuPower, energy)
+		}
+
+		// Add to internal tracker (which will handle priority-based retention)
+		// Each lifetime is retained separately, even when the PID is reused before export.
+		pm.terminatedProcessesTracker.addWithID(prevProcess.lifetimeID(), terminated)
+	}
+
 	pm.logger.Debug("Processing terminated processes", "terminated", len(procs.Terminated))
 	for pid := range procs.Terminated {
 		pidStr := fmt.Sprintf("%d", pid)
@@ -175,10 +214,7 @@ func (pm *PowerMonitor) calculateProcessPower(prev, newSnapshot *Snapshot) error
 		if !exists {
 			continue
 		}
-
-		// Add to internal tracker (which will handle priority-based retention)
-		// NOTE: Each terminated process is only added once since a process cannot be terminated twice
-		pm.terminatedProcessesTracker.Add(prevProcess.Clone())
+		freeze(prevProcess, uint32(pid))
 	}
 
 	running := procs.Running
@@ -202,44 +238,43 @@ func (pm *PowerMonitor) calculateProcessPower(prev, newSnapshot *Snapshot) error
 		process := newProcess(proc, zones)
 		pid := process.StringID() // to string
 
+		// A failed collection can consume the informer's PID-reuse notification.
+		if prevProcess := prev.Processes[pid]; prevProcess != nil && prevProcess.StartTime != process.StartTime {
+			if _, terminated := procs.Terminated[proc.PID]; !terminated {
+				freeze(prevProcess, uint32(proc.PID))
+			}
+		}
+
+		// Accumulate CPU energy only for the same process identity.
+		var prevZones ZoneUsageMap
+		if prevProcess := prev.Processes[pid]; prevProcess != nil && prevProcess.StartTime == process.StartTime {
+			prevZones = prevProcess.Zones
+		}
+
 		// For each zone in the node, calculate process's share
 		for zone, nodeZoneUsage := range zones {
-			if nodeZoneUsage.ActivePower == 0 || nodeZoneUsage.activeEnergy == 0 || nodeCPUTimeDelta == 0 {
-				continue
-			}
-
-			cpuTimeRatio := proc.CPUTimeDelta / nodeCPUTimeDelta
-			// Calculate energy  for this interval
-			activeEnergy := Energy(cpuTimeRatio * float64(nodeZoneUsage.activeEnergy))
-
-			// Calculate absolute energy based on previous data
-			absoluteEnergy := activeEnergy
-			if prev, exists := prev.Processes[pid]; exists {
-				if prevUsage, hasZone := prev.Zones[zone]; hasZone {
-					absoluteEnergy += prevUsage.EnergyTotal
-				}
-			}
-
-			// Calculate process's share of this zone's power and energy
-			process.Zones[zone] = Usage{
-				Power:       Power(cpuTimeRatio * nodeZoneUsage.ActivePower.MicroWatts()),
-				EnergyTotal: absoluteEnergy,
-			}
+			process.Zones[zone] = attributeZone(nodeZoneUsage, prevZones[zone].EnergyTotal, proc.CPUTimeDelta, nodeCPUTimeDelta)
 		}
 
 		// Add GPU power attribution if available
 		if gpuPower, hasGPU := gpuPowerByPID[uint32(proc.PID)]; hasGPU {
+			if tailGiven[uint32(proc.PID)] {
+				gpuPower = max(gpuPower-gpuTailByPID[uint32(proc.PID)], 0)
+			}
 			process.GPUPower = gpuPower
 		}
 
-		// Accumulate GPU energy: energy = power × time
-		if prevProc, exists := prev.Processes[pid]; exists {
+		// Copy GPU energy only when the start time matches. The previous total
+		// stays on the terminated record. This interval belongs to the process
+		// sampled now, including a process seen for the first time, the same as
+		// CPU energy.
+		if prevProc, exists := prev.Processes[pid]; exists && prevProc.StartTime == process.StartTime {
 			process.GPUEnergyTotal = prevProc.GPUEnergyTotal
-			if process.GPUPower > 0 {
-				timeDelta := newSnapshot.Node.Timestamp.Sub(prev.Node.Timestamp).Seconds()
-				if timeDelta > 0 {
-					process.GPUEnergyTotal += Energy(process.GPUPower * timeDelta * float64(Joule))
-				}
+		}
+		if process.GPUPower > 0 {
+			timeDelta := newSnapshot.Node.Timestamp.Sub(prev.Node.Timestamp).Seconds()
+			if timeDelta > 0 {
+				process.GPUEnergyTotal += Energy(process.GPUPower * timeDelta * float64(Joule))
 			}
 		}
 

@@ -8,6 +8,33 @@ This document describes the release workflow for Kepler.
 - Container images are stored in Quay.io
 - The workflow is fully automated through GitHub Actions
 
+## Release tags
+
+The release workflow rejects a version tag unless its commit is on `main`.
+Maintainers must also configure an active GitHub tag ruleset for `v*` that
+restricts tag creation, updates, and deletion to release maintainers. GitHub
+loads a tag-triggered workflow from the tagged commit, so the workflow check
+cannot replace the tag ruleset.
+
+## Archive signatures
+
+The release workflow signs the final binary and Helm chart archives with
+Sigstore Cosign. Each archive has a matching `.sigstore.json` bundle. The
+signing job verifies both bundles. The release job verifies them again after
+it downloads the signed artifacts. A failed check stops release publication.
+
 ## Release Process Overview
 
 ![Release Workflow](assets/release.png)
+
+## After Publishing a Release
+
+Once the release workflow succeeds and both the Helm chart archive and container
+image are published, open a follow-up PR to `main`:
+
+1. Update the default `BASELINE_VERSION` in
+   [`hack/test-helm.sh`](../../hack/test-helm.sh) to the new release version,
+   without the leading `v`.
+2. Update the script's `--help` default and the baseline version documented in
+   [Helm Validation](e2e-testing.md#helm-validation).
+3. Follow that guide to verify both upgrade modes.

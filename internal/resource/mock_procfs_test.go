@@ -47,9 +47,9 @@ func (m *MockProcInfo) CmdLine() ([]string, error) {
 	return args.Get(0).([]string), args.Error(1)
 }
 
-func (m *MockProcInfo) CPUTime() (float64, error) {
+func (m *MockProcInfo) CPUStat() (procCPUStat, error) {
 	args := m.Called()
-	return args.Get(0).(float64), args.Error(1)
+	return args.Get(0).(procCPUStat), args.Error(1)
 }
 
 // MockProcReader is a mock implementation of procInformer for testing
@@ -108,6 +108,11 @@ func (m *mockPodInformer) LookupByContainerID(containerID string) (*pod.Containe
 		return podInfo, args.Bool(1), args.Error(2)
 	}
 	return nil, args.Bool(1), args.Error(2)
+}
+
+func (m *mockPodInformer) LookupContainerID(namespace, podName, containerName string) (string, bool, error) {
+	args := m.Called(namespace, podName, containerName)
+	return args.String(0), args.Bool(1), args.Error(2)
 }
 
 func (m *mockPodInformer) Name() string {

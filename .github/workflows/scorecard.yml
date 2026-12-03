@@ -11,12 +11,16 @@ on: # yamllint disable-line rule:truthy
 permissions: {}
 
 jobs:
-  analysis:
+  # Code scanning includes this job ID in the analysis key, so changing it
+  # would start a new code scanning configuration.
+  upload-sarif:
     name: Scorecard analysis
     runs-on: ubuntu-latest
     permissions:
       # Needed to checkout code.
       contents: read
+      # Needed to upload the results to the code scanning dashboard.
+      security-events: write
       # Needed to publish results and get a badge (see publish_results below).
       id-token: write
       # Uncomment the permissions below if installing in a private repository.
@@ -24,12 +28,12 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Run analysis
-        uses: ossf/scorecard-action@v2.4.3
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
         with:
           results_file: scorecard-results.sarif
           results_format: sarif
@@ -51,41 +55,14 @@ jobs:
       # Upload the results as artifacts (optional). Commenting out will disable uploads of run results in SARIF
       # format to the repository Actions tab.
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: scorecard-sarif-raw
+          name: SARIF file
           path: scorecard-results.sarif
           retention-days: 1 # Keeping the results for 1 day
 
-  upload-sarif:
-    name: Filter and upload SARIF
-    needs: analysis
-    runs-on: ubuntu-latest
-    permissions:
-      # Needed to upload the results to code-scanning dashboard.
-      security-events: write
-      # Needed to download workflow artifacts.
-      actions: read
-
-    steps:
-      - name: Download raw SARIF artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: scorecard-sarif-raw
-
-      # Filter out Pinned-Dependencies findings from SARIF.
-      # We intentionally use tagged versions (e.g. @v6) instead of commit
-      # SHAs for readability and Dependabot compatibility. The scorecard-action
-      # has no option to exclude individual checks, so we strip these results
-      # from the SARIF before uploading to code scanning.
-      - name: Filter Pinned-Dependencies from SARIF
-        run: |
-          jq '(.runs[].results) |= map(select(.ruleId != "PinnedDependenciesID"))' \
-            scorecard-results.sarif > scorecard-filtered.sarif
-          mv scorecard-filtered.sarif scorecard-results.sarif
-
       # Upload the results to GitHub's code scanning dashboard.
       - name: Upload to code-scanning
-        uses: github/codeql-action/upload-sarif@v4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: scorecard-results.sarif

@@ -11,6 +11,42 @@ Kepler exports metrics in Prometheus format that can be scraped by Prometheus or
 - **COUNTER**: A cumulative metric that only increases over time
 - **GAUGE**: A metric that can increase and decrease
 
+### Energy Zones
+
+CPU energy and power metrics carry a `zone` label. A zone is a hardware power domain reported by the underlying power meter. With the default RAPL (Running Average Power Limiting) meter, the following zones can appear:
+
+- `psys`: the entire platform / system on chip (SoC)
+- `package`: the whole CPU socket, including cores, cache, memory controller, and integrated GPU
+- `core`: the CPU cores only
+- `uncore`: the uncore parts of the package, such as an integrated GPU
+- `dram`: the memory attached to the memory controller
+
+Which zones are exported depends entirely on what the hardware and the kernel expose on that machine. It is common that CPUs support only a subset of these zones. A zone that is not available will not appear in the metrics.
+
+Some zones overlap and therefore zones should not be summed. `package` already contains `core`, `uncore`, and part of what `psys` covers. It is advised to filter on a single zone in queries, for example `kepler_node_cpu_watts{zone="package"}`.
+
+### DRAM Energy
+
+Kepler 0.10.0 and later has no separate DRAM metric. DRAM energy is the `dram` zone of the CPU metrics, at every level:
+
+```promql
+kepler_node_cpu_watts{zone="dram"}
+kepler_container_cpu_joules_total{zone="dram"}
+kepler_pod_cpu_watts{zone="dram"}
+```
+
+Kepler only reports energy that a hardware meter measures. It does not estimate DRAM energy when the machine does not report it, so on such machines there is no `zone="dram"` series at all. This is common: many client CPUs and AMD processors do not expose a DRAM domain, and virtual machines usually expose no RAPL domains.
+
+To check what a node reports, list the RAPL domain names on the host:
+
+```bash
+cat /sys/class/powercap/intel-rapl:*/name
+```
+
+If no line reads `dram`, Kepler cannot report DRAM energy on that node. If it does and the metrics still have no `dram` zone, check that `rapl.zones` in the [configuration](configuration.md) is empty or includes `dram`.
+
+Users upgrading from 0.9.x, where `kepler_container_joules_total` had a component per resource, can find what changed in [Upgrading from 0.9.x](https://sustainable-computing.io/blog/kepler-0-10-rewrite/).
+
 ## Metrics Reference
 
 ### Node Metrics
@@ -67,6 +103,8 @@ These metrics provide energy and power information at the node level.
   - `model_name`
   - `physical_id`
   - `core_id`
+- **Constant Labels**:
+  - `node_name`
 
 #### kepler_node_cpu_joules_total
 
@@ -143,6 +181,18 @@ These metrics provide energy and power information at the node level.
 - **Constant Labels**:
   - `node_name`
 
+#### kepler_node_gpu_info
+
+- **Type**: GAUGE
+- **Description**: GPU device information for mapping index to UUID/name
+- **Labels**:
+  - `gpu`
+  - `gpu_uuid`
+  - `gpu_name`
+  - `vendor`
+- **Constant Labels**:
+  - `node_name`
+
 #### kepler_node_gpu_joules_total
 
 - **Type**: COUNTER
@@ -181,6 +231,19 @@ These metrics provide energy and power information for containers.
   - `runtime`
   - `state`
   - `zone`
+  - `pod_id`
+- **Constant Labels**:
+  - `node_name`
+
+#### kepler_container_cpu_seconds_total
+
+- **Type**: COUNTER
+- **Description**: Total user and system time of cpu at container level in seconds
+- **Labels**:
+  - `container_id`
+  - `container_name`
+  - `runtime`
+  - `state`
   - `pod_id`
 - **Constant Labels**:
   - `node_name`

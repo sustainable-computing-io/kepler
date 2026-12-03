@@ -6,6 +6,7 @@ package config
 import (
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/url"
 	"os"
@@ -53,6 +54,13 @@ type (
 		ProcFS string `yaml:"procfs"`
 	}
 
+	// Cpu configuration controls how CPU power meters are selected.
+	// PreferredMeters lists backends in preference order. The first backend
+	// that initializes successfully and reports zones is used.
+	Cpu struct {
+		PreferredMeters []string `yaml:"preferredMeters"`
+	}
+
 	// Rapl configuration
 	Rapl struct {
 		Zones []string `yaml:"zones"`
@@ -91,6 +99,11 @@ type (
 			Enabled *bool    `yaml:"enabled"`
 			Zones   []string `yaml:"zones"`
 		} `yaml:"fake-cpu-meter"`
+		FakeGPUMeter struct {
+			Enabled     *bool  `yaml:"enabled"`
+			DeviceCount int    `yaml:"deviceCount"` // number of fake GPUs (default: 1)
+			SharingMode string `yaml:"sharingMode"` // "exclusive" or "time-slicing" (default: "time-slicing")
+		} `yaml:"fake-gpu-meter"`
 	}
 	Web struct {
 		Config          string   `yaml:"configFile"`
@@ -116,7 +129,8 @@ type (
 
 	// Exporter configuration
 	StdoutExporter struct {
-		Enabled *bool `yaml:"enabled"`
+		Enabled  *bool         `yaml:"enabled"`
+		Interval time.Duration `yaml:"interval"`
 	}
 
 	PrometheusExporter struct {
@@ -149,6 +163,13 @@ type (
 		Config      string      `yaml:"config"`
 		Node        string      `yaml:"nodeName"`
 		PodInformer PodInformer `yaml:"podInformer"`
+
+		// Identity of the pod and container kepler runs in. Set together, they
+		// let kepler attribute its own processes to its own container when it
+		// runs in a private cgroup namespace (the unprivileged default).
+		PodName       string `yaml:"podName"`
+		PodNamespace  string `yaml:"podNamespace"`
+		ContainerName string `yaml:"containerName"`
 	}
 
 	// Platform contains settings for platform power monitoring
@@ -179,6 +200,10 @@ type (
 		// Required for MIG power attribution. If empty, auto-discovered via K8s API.
 		// Example: "http://10.131.2.22:9400/metrics"
 		DCGMEndpoint string `yaml:"dcgmEndpoint"`
+
+		// MetricsCacheTTL controls how long dcgm-exporter metrics are cached for MIG
+		// power attribution. If nil, the NVIDIA backend default is used. 0 disables caching.
+		MetricsCacheTTL *time.Duration `yaml:"metricsCacheTTL,omitempty"`
 	}
 
 	// Experimental contains experimental features (no stability guarantees)
@@ -192,6 +217,7 @@ type (
 		Log      Log      `yaml:"log"`
 		Host     Host     `yaml:"host"`
 		Monitor  Monitor  `yaml:"monitor"`
+		Cpu      Cpu      `yaml:"cpu"`
 		Rapl     Rapl     `yaml:"rapl"`
 		Exporter Exporter `yaml:"exporter"`
 		Web      Web      `yaml:"web"`
@@ -203,6 +229,11 @@ type (
 		// use omitempty to suppress printing (String) Experimental configuration
 		// when it is empty
 		Experimental *Experimental `yaml:"experimental,omitempty"`
+
+		// unknownFields holds the keys present in the config file that do not
+		// map to any field above. They are dropped silently by the decoder, so
+		// they are kept here to be reported at startup.
+		unknownFields []string `yaml:"-"`
 	}
 )
 
@@ -264,6 +295,9 @@ const (
 	MonitorStaleness         = "monitor.staleness" // not a flag
 	MonitorMaxTerminatedFlag = "monitor.max-terminated"
 
+	// CPU
+	CpuPreferredMeters = "cpu.preferredMeters" // not a flag
+
 	// RAPL
 	RaplZones = "rapl.zones" // not a flag
 
@@ -273,7 +307,8 @@ const (
 	WebListenAddressFlag = "web.listen-address"
 
 	// Exporters
-	ExporterStdoutEnabledFlag = "exporter.stdout"
+	ExporterStdoutEnabledFlag  = "exporter.stdout"
+	ExporterStdoutIntervalFlag = "exporter.stdout.interval"
 
 	ExporterPrometheusEnabledFlag = "exporter.prometheus"
 	// NOTE: not a flag
@@ -285,6 +320,10 @@ const (
 	KubeConfigFlag   = "kube.config"
 	KubeNodeNameFlag = "kube.node-name"
 
+	KubePodNameFlag       = "kube.pod-name"
+	KubePodNamespaceFlag  = "kube.pod-namespace"
+	KubeContainerNameFlag = "kube.container-name"
+
 	// Experimental Platform flags
 	ExperimentalPlatformRedfishEnabledFlag  = "experimental.platform.redfish.enabled"
 	ExperimentalPlatformRedfishNodeNameFlag = "experimental.platform.redfish.node-name"
@@ -295,9 +334,12 @@ const (
 	ExperimentalHwmonZonesFlag        = "experimental.hwmon.zones"
 
 	// Experimental GPU flags
-	ExperimentalGPUEnabledFlag      = "experimental.gpu.enabled"
-	ExperimentalGPUIdlePowerFlag    = "experimental.gpu.idle-power"
-	ExperimentalGPUDCGMEndpointFlag = "experimental.gpu.dcgm-endpoint"
+	ExperimentalGPUEnabledFlag         = "experimental.gpu.enabled"
+	ExperimentalGPUIdlePowerFlag       = "experimental.gpu.idle-power"
+	ExperimentalGPUDCGMEndpointFlag    = "experimental.gpu.dcgm-endpoint"
+	ExperimentalGPUMetricsCacheTTLFlag = "experimental.gpu.metrics-cache-ttl"
+
+	defaultGPUMetricsCacheTTL = 2 * time.Second
 
 // WARN:  dev settings shouldn't be exposed as flags as flags are intended for end users
 )
@@ -313,6 +355,9 @@ func DefaultConfig() *Config {
 			SysFS:  "/sys",
 			ProcFS: "/proc",
 		},
+		Cpu: Cpu{
+			PreferredMeters: []string{"rapl", "hwmon"},
+		},
 		Rapl: Rapl{
 			Zones: []string{},
 		},
@@ -325,7 +370,8 @@ func DefaultConfig() *Config {
 		},
 		Exporter: Exporter{
 			Stdout: StdoutExporter{
-				Enabled: ptr.To(false),
+				Enabled:  ptr.To(false),
+				Interval: 2 * time.Second,
 			},
 			Prometheus: PrometheusExporter{
 				Enabled:         ptr.To(true),
@@ -347,6 +393,7 @@ func DefaultConfig() *Config {
 				Mode:         "kubelet",
 				PollInterval: 15 * time.Second,
 			},
+			ContainerName: "kepler",
 		},
 
 		// NOTE: Experimental config will be nil by default and only allocated when needed
@@ -355,7 +402,33 @@ func DefaultConfig() *Config {
 	}
 
 	cfg.Dev.FakeCpuMeter.Enabled = ptr.To(false)
+	cfg.Dev.FakeGPUMeter.Enabled = ptr.To(false)
+	cfg.Dev.FakeGPUMeter.DeviceCount = 1
+	cfg.Dev.FakeGPUMeter.SharingMode = "time-slicing"
 	return cfg
+}
+
+// ApplyCpuMeterDeprecations translates legacy CPU-meter selectors into an
+// effective cpu.preferredMeters value and logs a deprecation warning per
+// translation.
+//
+// Legacy selectors:
+//   - experimental.hwmon.forceEnabled=true → cpu.preferredMeters: ["hwmon"]
+//   - dev.fake-cpu-meter.enabled=true      → cpu.preferredMeters: ["fake"]
+//
+// Legacy selectors win over an explicit cpu.preferredMeters when set, since
+// operators who set them today expect the legacy behavior. When both legacy
+// keys are set, fake takes precedence over hwmon. The legacy keys will stop
+// working in a future release.
+func (c *Config) ApplyCpuMeterDeprecations(logger *slog.Logger) {
+	switch {
+	case ptr.Deref(c.Dev.FakeCpuMeter.Enabled, false):
+		logger.Warn(`dev.fake-cpu-meter.enabled is deprecated; set cpu.preferredMeters: ["fake"] instead`)
+		c.Cpu.PreferredMeters = []string{"fake"}
+	case c.Experimental != nil && ptr.Deref(c.Experimental.Hwmon.ForceEnabled, false):
+		logger.Warn(`experimental.hwmon.forceEnabled is deprecated; set cpu.preferredMeters: ["hwmon"] instead`)
+		c.Cpu.PreferredMeters = []string{"hwmon"}
+	}
 }
 
 // Load loads configuration from an io.Reader
@@ -370,6 +443,7 @@ func Load(r io.Reader) (*Config, error) {
 	if err := yaml.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("failed to parse config: %w", err)
 	}
+	cfg.unknownFields = unknownFields(data)
 	cfg.sanitize()
 
 	if err := cfg.Validate(); err != nil {
@@ -438,6 +512,7 @@ func RegisterFlags(app *kingpin.Application) ConfigUpdaterFn {
 
 	// exporters
 	stdoutExporterEnabled := app.Flag(ExporterStdoutEnabledFlag, "Enable stdout exporter").Default("false").Bool()
+	stdoutExporterInterval := app.Flag(ExporterStdoutIntervalFlag, "Interval for printing the power table; must be greater than zero").Default("2s").Duration()
 
 	prometheusExporterEnabled := app.Flag(ExporterPrometheusEnabledFlag, "Enable Prometheus exporter").Default("true").Bool()
 
@@ -447,6 +522,9 @@ func RegisterFlags(app *kingpin.Application) ConfigUpdaterFn {
 	kubernetes := app.Flag(KubernetesFlag, "Monitor kubernetes").Default("false").Bool()
 	kubeconfig := app.Flag(KubeConfigFlag, "Path to a kubeconfig. Only required if out-of-cluster.").ExistingFile()
 	nodeName := app.Flag(KubeNodeNameFlag, "Name of kubernetes node on which kepler is running.").String()
+	podName := app.Flag(KubePodNameFlag, "Name of the pod kepler is running in. Needed with the pod namespace to attribute kepler's own processes when it runs in a private cgroup namespace.").String()
+	podNamespace := app.Flag(KubePodNamespaceFlag, "Namespace of the pod kepler is running in.").String()
+	containerName := app.Flag(KubeContainerNameFlag, "Name of kepler's container in its pod.").String()
 
 	// experimental platform
 	redfishEnabled := app.Flag(ExperimentalPlatformRedfishEnabledFlag, "Enable experimental Redfish BMC power monitoring").Default("false").Bool()
@@ -461,6 +539,7 @@ func RegisterFlags(app *kingpin.Application) ConfigUpdaterFn {
 	gpuEnabled := app.Flag(ExperimentalGPUEnabledFlag, "Enable experimental GPU power monitoring").Default("false").Bool()
 	gpuIdlePower := app.Flag(ExperimentalGPUIdlePowerFlag, "GPU idle power in Watts (0 = auto-detect from idle observations)").Default("0").Float64()
 	gpuDCGMEndpoint := app.Flag(ExperimentalGPUDCGMEndpointFlag, "dcgm-exporter metrics endpoint URL for MIG power attribution (auto-discovered if empty)").Default("").String()
+	gpuMetricsCacheTTL := app.Flag(ExperimentalGPUMetricsCacheTTLFlag, "dcgm-exporter metrics cache TTL for MIG power attribution (0s to disable cache)").Default(defaultGPUMetricsCacheTTL.String()).Duration()
 
 	return func(cfg *Config) error {
 		// Logging settings
@@ -503,6 +582,9 @@ func RegisterFlags(app *kingpin.Application) ConfigUpdaterFn {
 		if flagsSet[ExporterStdoutEnabledFlag] {
 			cfg.Exporter.Stdout.Enabled = stdoutExporterEnabled
 		}
+		if flagsSet[ExporterStdoutIntervalFlag] {
+			cfg.Exporter.Stdout.Interval = *stdoutExporterInterval
+		}
 
 		if flagsSet[ExporterPrometheusEnabledFlag] {
 			cfg.Exporter.Prometheus.Enabled = prometheusExporterEnabled
@@ -524,6 +606,18 @@ func RegisterFlags(app *kingpin.Application) ConfigUpdaterFn {
 			cfg.Kube.Node = *nodeName
 		}
 
+		if flagsSet[KubePodNameFlag] {
+			cfg.Kube.PodName = *podName
+		}
+
+		if flagsSet[KubePodNamespaceFlag] {
+			cfg.Kube.PodNamespace = *podNamespace
+		}
+
+		if flagsSet[KubeContainerNameFlag] {
+			cfg.Kube.ContainerName = *containerName
+		}
+
 		// Apply experimental platform settings
 		if err := applyRedfishConfig(cfg, flagsSet, redfishEnabled, redfishNodeName, redfishConfig); err != nil {
 			return err
@@ -535,7 +629,7 @@ func RegisterFlags(app *kingpin.Application) ConfigUpdaterFn {
 		}
 
 		// Apply experimental GPU settings
-		applyGPUConfig(cfg, flagsSet, gpuEnabled, gpuIdlePower, gpuDCGMEndpoint)
+		applyGPUConfig(cfg, flagsSet, gpuEnabled, gpuIdlePower, gpuDCGMEndpoint, gpuMetricsCacheTTL)
 
 		// Resolve Kube.Node fallback to hostname when Kubernetes is not enabled
 		// and no node name was set by flags or YAML
@@ -672,7 +766,7 @@ func applyHwmonFlags(hwmon *Hwmon, flagsSet map[string]bool, forceEnabled *bool,
 }
 
 // applyGPUConfig applies GPU configuration from flags
-func applyGPUConfig(cfg *Config, flagsSet map[string]bool, enabled *bool, idlePower *float64, dcgmEndpoint *string) {
+func applyGPUConfig(cfg *Config, flagsSet map[string]bool, enabled *bool, idlePower *float64, dcgmEndpoint *string, metricsCacheTTL *time.Duration) {
 	// Early exit if GPU enabled flag is not set and config file does not have experimental section
 	if !flagsSet[ExperimentalGPUEnabledFlag] && cfg.Experimental == nil {
 		return
@@ -694,6 +788,11 @@ func applyGPUConfig(cfg *Config, flagsSet map[string]bool, enabled *bool, idlePo
 		}
 		if flagsSet[ExperimentalGPUDCGMEndpointFlag] {
 			cfg.Experimental.GPU.DCGMEndpoint = *dcgmEndpoint
+		}
+		if flagsSet[ExperimentalGPUMetricsCacheTTLFlag] {
+			cfg.Experimental.GPU.MetricsCacheTTL = metricsCacheTTL
+		} else if cfg.Experimental.GPU.MetricsCacheTTL == nil {
+			cfg.Experimental.GPU.MetricsCacheTTL = ptr.To(defaultGPUMetricsCacheTTL)
 		}
 	}
 }
@@ -786,6 +885,10 @@ func (c *Config) sanitize() {
 		c.Web.ListenAddresses[i] = strings.TrimSpace(c.Web.ListenAddresses[i])
 	}
 
+	for i := range c.Cpu.PreferredMeters {
+		c.Cpu.PreferredMeters[i] = strings.TrimSpace(c.Cpu.PreferredMeters[i])
+	}
+
 	for i := range c.Rapl.Zones {
 		c.Rapl.Zones[i] = strings.TrimSpace(c.Rapl.Zones[i])
 	}
@@ -801,14 +904,23 @@ func (c *Config) sanitize() {
 
 	c.Experimental.Platform.Redfish.NodeName = strings.TrimSpace(c.Experimental.Platform.Redfish.NodeName)
 	c.Experimental.Platform.Redfish.ConfigFile = strings.TrimSpace(c.Experimental.Platform.Redfish.ConfigFile)
+	// The experimental section can come from YAML or from another feature's flags, in which
+	// case the Redfish defaults were never applied. A zero timeout means no deadline at all,
+	// so fall back to the default when it was left out or set to 0s explicitly.
+	if c.Experimental.Platform.Redfish.HTTPTimeout == 0 {
+		c.Experimental.Platform.Redfish.HTTPTimeout = defaultRedfishConfig().HTTPTimeout
+	}
 
 	// Sanitize Hwmon fields
 	for i := range c.Experimental.Hwmon.Zones {
 		c.Experimental.Hwmon.Zones[i] = strings.TrimSpace(c.Experimental.Hwmon.Zones[i])
 	}
 
-	// If all experimental features are disabled, set experimental to nil to hide it
-	if !c.experimentalFeatureEnabled() {
+	// hwmon zones and chip rules are selected through cpu.preferredMeters
+	// rather than an experimental feature flag, so the section must survive
+	// sanitization even when no experimental feature is toggled on.
+	hwmonConfigured := len(c.Experimental.Hwmon.Zones) > 0 || len(c.Experimental.Hwmon.ChipRules) > 0
+	if !c.experimentalFeatureEnabled() && !hwmonConfigured {
 		c.Experimental = nil
 	}
 }
@@ -875,6 +987,19 @@ func (c *Config) Validate(skips ...SkipValidation) error {
 			}
 		}
 	}
+	{ // cpu.preferredMeters
+		// Keep this list in sync with the switch in internal/device/cpu_power_meter.go.
+		validCpuMeters := map[string]bool{
+			"rapl":  true,
+			"hwmon": true,
+			"fake":  true,
+		}
+		for _, name := range c.Cpu.PreferredMeters {
+			if !validCpuMeters[name] {
+				errs = append(errs, fmt.Sprintf("invalid cpu.preferredMeters entry %q, must be one of %q, %q, %q", name, "rapl", "hwmon", "fake"))
+			}
+		}
+	}
 	{ // Monitor
 		if c.Monitor.Interval < 0 {
 			errs = append(errs, fmt.Sprintf("invalid monitor interval: %s can't be negative", c.Monitor.Interval))
@@ -887,6 +1012,25 @@ func (c *Config) Validate(skips ...SkipValidation) error {
 			errs = append(errs, fmt.Sprintf("invalid monitor min terminated energy threshold: %d can't be negative", c.Monitor.MinTerminatedEnergyThreshold))
 		}
 	}
+	{ // Stdout exporter
+		if c.Exporter.Stdout.Interval <= 0 {
+			errs = append(errs, fmt.Sprintf("invalid stdout exporter interval: %s must be greater than zero", c.Exporter.Stdout.Interval))
+		}
+	}
+	{ // Development
+		fakeGPU := c.Dev.FakeGPUMeter
+		if ptr.Deref(fakeGPU.Enabled, false) {
+			if fakeGPU.DeviceCount <= 0 {
+				errs = append(errs, fmt.Sprintf("invalid dev.fake-gpu-meter.deviceCount: %d, must be greater than 0", fakeGPU.DeviceCount))
+			}
+			switch fakeGPU.SharingMode {
+			case "exclusive", "time-slicing":
+				// valid
+			default:
+				errs = append(errs, fmt.Sprintf("invalid dev.fake-gpu-meter.sharingMode: %q, must be \"exclusive\" or \"time-slicing\"", fakeGPU.SharingMode))
+			}
+		}
+	}
 	{ // Kubernetes
 		if ptr.Deref(c.Kube.Enabled, false) {
 			if c.Kube.Config != "" {
@@ -896,6 +1040,9 @@ func (c *Config) Validate(skips ...SkipValidation) error {
 			}
 			if c.Kube.Node == "" {
 				errs = append(errs, fmt.Sprintf("%s not supplied but %s set to true", KubeNodeNameFlag, KubernetesFlag))
+			}
+			if (c.Kube.PodName == "") != (c.Kube.PodNamespace == "") {
+				errs = append(errs, fmt.Sprintf("%s and %s must be supplied together", KubePodNameFlag, KubePodNamespaceFlag))
 			}
 
 			// Validate PodInformer mode
@@ -936,9 +1083,15 @@ func (c *Config) validateExperimentalConfig(validationSkipped map[SkipValidation
 					errs = append(errs, fmt.Sprintf("unreadable Redfish config file: %s: %s", c.Experimental.Platform.Redfish.ConfigFile, err.Error()))
 				}
 			}
+			if c.Experimental.Platform.Redfish.HTTPTimeout < 0 {
+				errs = append(errs, fmt.Sprintf("invalid Redfish httpTimeout: %s can't be negative", c.Experimental.Platform.Redfish.HTTPTimeout))
+			}
 		}
 
 		errs = append(errs, validateDCGMEndpoint(c.Experimental.GPU.DCGMEndpoint)...)
+		if c.Experimental.GPU.MetricsCacheTTL != nil && *c.Experimental.GPU.MetricsCacheTTL < 0 {
+			errs = append(errs, fmt.Sprintf("invalid gpu metrics cache TTL: %s can't be negative", *c.Experimental.GPU.MetricsCacheTTL))
+		}
 	}
 
 	return errs
@@ -1076,8 +1229,10 @@ func (c *Config) manualString() string {
 		{MonitorIntervalFlag, c.Monitor.Interval.String()},
 		{MonitorStaleness, c.Monitor.Staleness.String()},
 		{MonitorMaxTerminatedFlag, fmt.Sprintf("%d", c.Monitor.MaxTerminated)},
+		{CpuPreferredMeters, strings.Join(c.Cpu.PreferredMeters, ", ")},
 		{RaplZones, strings.Join(c.Rapl.Zones, ", ")},
 		{ExporterStdoutEnabledFlag, fmt.Sprintf("%v", c.Exporter.Stdout.Enabled)},
+		{ExporterStdoutIntervalFlag, c.Exporter.Stdout.Interval.String()},
 		{ExporterPrometheusEnabledFlag, fmt.Sprintf("%v", c.Exporter.Prometheus.Enabled)},
 		{ExporterPrometheusDebugCollectors, strings.Join(c.Exporter.Prometheus.DebugCollectors, ", ")},
 		{ExporterPrometheusMetricsFlag, c.Exporter.Prometheus.MetricsLevel.String()},

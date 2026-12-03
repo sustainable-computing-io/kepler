@@ -180,9 +180,15 @@ test-e2e: build ## Test e2e binary build (requires sudo to run)
 	@echo ""
 	@echo "Prerequisites: Intel RAPL, stress-ng (for workload tests)"
 
+# Guard the e2e overlay ConfigMap: kustomize replaces the whole config.yaml
+# string, so this diffs it against production and allows only fake-gpu-meter.enabled.
+.PHONY: check-e2e-overlay-config
+check-e2e-overlay-config: ## Confirm e2e overlay ConfigMap differs only by fake-gpu-meter.enabled
+	python3 ./hack/check-e2e-overlay-config.py
+
 # Build and run k8s e2e tests
 .PHONY: test-e2e-k8s
-test-e2e-k8s: ## Test K8s e2e (requires: make cluster-up image deploy)
+test-e2e-k8s: check-e2e-overlay-config ## Test K8s e2e (requires: make cluster-up image deploy with the e2e overlay)
 	@echo "Running K8s e2e tests..."
 	@echo "Optional flags:"
 	@echo "  -kepler.namespace=kepler"
@@ -190,7 +196,7 @@ test-e2e-k8s: ## Test K8s e2e (requires: make cluster-up image deploy)
 	@echo "  -kepler.metrics-port=8888"
 	@echo "  -kepler.local-port=28282"
 	@echo ""
-	cd test/e2e-k8s && $(GOTEST) -v -timeout=15m .
+	cd test/e2e-k8s && $(GOTEST) -v -count=1 -timeout=15m .
 
 # Generate metrics documentation
 .PHONY: gen-metrics-docs
@@ -233,8 +239,8 @@ image: ## Docker image build
 # Build multi-architecture Docker images (local, no push)
 .PHONY: image-multi
 image-multi: ## Docker multi-arch image build (local)
-	@for arch in $(IMAGE_ARCHES); do \
-		$(MAKE) image GOARCH=$$arch KEPLER_IMAGE=$(KEPLER_IMAGE)-$$arch; \
+	@set -e; for arch in $(IMAGE_ARCHES); do \
+		$(MAKE) image GOARCH=$$arch KEPLER_IMAGE=$(KEPLER_IMAGE)-$$arch ADDITIONAL_TAGS=; \
 	done
 
 # Push Docker image
@@ -245,12 +251,10 @@ push: ## Docker image push to registry
 # Push multi-architecture Docker images and create manifest
 .PHONY: push-multi
 push-multi: ## Docker multi-arch manifest push
-	@for arch in $(IMAGE_ARCHES); do \
+	@set -e; for arch in $(IMAGE_ARCHES); do \
 		docker push $(KEPLER_IMAGE)-$$arch; \
 	done
-	docker manifest create --amend $(KEPLER_IMAGE) \
-		$(foreach arch,$(IMAGE_ARCHES),$(KEPLER_IMAGE)-$(arch))
-	docker manifest push $(KEPLER_IMAGE)
+	$(call docker_manifest_push,$(KEPLER_IMAGE),$(ADDITIONAL_TAGS),$(IMAGE_ARCHES))
 
 # Run the application
 .PHONY: run
@@ -291,10 +295,17 @@ cluster-down: ## K8s cluster teardown
 	VERSION=$(LOCAL_DEV_CLUSTER_VERSION) \
 	./hack/cluster.sh down
 
+# kustomize root for make deploy. Default is production manifests.
+# k8s-bm sets this to manifests/overlays/e2e to enable the fake GPU meter.
+KUSTOMIZE_DIR ?= manifests/k8s
+# Overlay patches live under manifests/k8s/patches/, outside the overlay
+# directory, so kustomize needs LoadRestrictionsNone for that path.
+KUSTOMIZE_FLAGS ?=
+
 # Deploy Kepler to the K8s cluster
 .PHONY: deploy
 deploy: ## Deploy Kepler to K8s cluster
-	kubectl kustomize manifests/k8s | \
+	kubectl kustomize $(KUSTOMIZE_FLAGS) $(KUSTOMIZE_DIR) | \
 	sed -e "s|<KEPLER_IMAGE>|$(KEPLER_IMAGE)|g" | \
 	kubectl apply --server-side --force-conflicts -f -
 
@@ -317,6 +328,27 @@ define docker_tag
 	for tag in $$(echo $$tags | tr -s , ' ' ); do \
 		docker tag $$img $$img_path:$$tag ;\
 	done \
+}
+endef
+
+# docker_manifest_push accepts an image:tag, a list of additional tags
+# comma-separated and a list of architectures space-separated. The per-arch
+# images foo:bar-<arch> must already be pushed. It creates and pushes a manifest
+# list for foo:bar and for each additional tag, e.g. foo:a, foo:b
+# It uses buildx imagetools because buildx pushes each per-arch image as an
+# index with an attestation manifest, which docker manifest create rejects.
+define docker_manifest_push
+@{ \
+	set -eu ;\
+	img="$(1)" ;\
+	tags="$(2)" ;\
+	img_path=$${img%:*} ;\
+	tag_args="-t $$img" ;\
+	for tag in $$(echo $$tags | tr -s , ' ' ); do \
+		tag_args="$$tag_args -t $$img_path:$$tag" ;\
+	done ;\
+	echo "creating manifest list $$tag_args" ;\
+	docker buildx imagetools create $$tag_args $(foreach arch,$(3),$$img-$(arch)) ;\
 }
 endef
 
