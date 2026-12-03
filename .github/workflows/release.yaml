@@ -233,8 +233,10 @@ jobs:
             ref="$IMG_BASE/kepler@$digest"
             test -s "$sbom"
             cosign attest --yes --type spdxjson --predicate "$sbom" "$ref"
+            # Large attestation payloads can stall the runner's secret masking.
             cosign verify-attestation --type spdxjson --certificate-identity "$identity" \
-              --certificate-oidc-issuer https://token.actions.githubusercontent.com "$ref"
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com "$ref" >/dev/null
+            printf 'Verified SPDX attestation for %s\n' "$ref"
           done <<< "$platform_digests"
 
       - name: Upload Signed Release Artifacts
