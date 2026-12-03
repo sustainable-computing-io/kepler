@@ -349,10 +349,44 @@ cosign verify-blob "kepler-helm-${VERSION}.tgz" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-Use the archive that passed verification. To install the verified chart archive,
-run `helm install kepler "kepler-helm-${VERSION}.tgz"` with the namespace options
-you need. These signatures do not provide Helm GPG provenance files, so
-`helm install --verify` does not check them.
+Use the archive that passed verification. Verify and pin the image before you
+install the chart, as shown below. These signatures do not provide Helm GPG
+provenance files, so `helm install --verify` does not check them.
+
+### Verify registry artifacts
+
+For a release with registry signatures, resolve the image tag to a digest and
+pull the OCI chart. Verify both digests against the release workflow identity.
+Replace the example tag with the release you want to install.
+
+```bash
+set -euo pipefail
+RELEASE_TAG=v1.2.3
+VERSION=${RELEASE_TAG#v}
+IDENTITY="https://github.com/sustainable-computing-io/kepler/.github/workflows/release.yaml@refs/tags/$RELEASE_TAG"
+IMAGE=quay.io/sustainable_computing_io/kepler
+CHART=quay.io/sustainable_computing_io/charts/kepler
+
+IMAGE_DIGEST=$(docker buildx imagetools inspect "$IMAGE:$RELEASE_TAG" --format '{{.Manifest.Digest}}')
+chart_output=$(helm pull "oci://$CHART" --version "$VERSION")
+[[ $chart_output =~ Digest:[[:space:]]*(sha256:[0-9a-f]{64}) ]]
+CHART_DIGEST=${BASH_REMATCH[1]}
+
+cosign verify "$IMAGE@$IMAGE_DIGEST" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+cosign verify "$CHART@$CHART_DIGEST" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+# Install the downloaded chart with the verified image digest.
+helm install kepler "kepler-${VERSION}.tgz" \
+  --set-string image.tag="$RELEASE_TAG@$IMAGE_DIGEST"
+```
+
+To install the chart archive from the GitHub Release instead, verify its blob
+signature and replace the chart path with `kepler-helm-${VERSION}.tgz`.
 
 ### Check Deployment Status
 

@@ -14,13 +14,15 @@ concurrency:
 
 env:
   RELEASE_TAG: ${{ github.ref_name }}
+  IMG_BASE: quay.io/sustainable_computing_io
 
 jobs:
   build:
     if: github.repository == 'sustainable-computing-io/kepler'
     runs-on: ubuntu-latest
-    env:
-      IMG_BASE: quay.io/sustainable_computing_io
+    outputs:
+      image_digest: ${{ steps.push_image.outputs.digest }}
+      chart_digest: ${{ steps.push_chart.outputs.digest }}
     steps:
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -63,7 +65,7 @@ jobs:
       - name: Login to Image Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          registry: ${{ env.IMG_BASE }}
+          registry: quay.io
           username: ${{ secrets.BOT_NAME }}
           password: ${{ secrets.BOT_TOKEN }}
 
@@ -115,17 +117,25 @@ jobs:
             bin/*.tar.gz
 
       - name: Push Image
+        id: push_image
         shell: bash
         run: |
-          make push-multi VERSION="$RELEASE_TAG"
+          metadata_file=$(mktemp)
+          make push-multi VERSION="$RELEASE_TAG" IMAGE_INDEX_METADATA="$metadata_file"
+          digest=$(jq -er '."containerimage.descriptor".digest | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata_file")
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
       - name: Push Helm Chart to OCI registry
+        id: push_chart
         shell: bash
         run: |
           VERSION="$RELEASE_TAG"
           # Remove 'v' prefix from version
           CHART_VERSION=${VERSION#v}
-          helm push "helm-releases/kepler-helm-${CHART_VERSION}.tgz" "oci://$IMG_BASE/charts"
+          push_output=$(helm push "helm-releases/kepler-helm-${CHART_VERSION}.tgz" "oci://$IMG_BASE/charts")
+          printf '%s\n' "$push_output"
+          [[ $push_output =~ Digest:[[:space:]]*(sha256:[0-9a-f]{64}) ]]
+          printf 'digest=%s\n' "${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
 
   sign:
     needs: build
@@ -141,6 +151,30 @@ jobs:
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Login to Image Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: quay.io
+          username: ${{ secrets.BOT_NAME }}
+          password: ${{ secrets.BOT_TOKEN }}
+
+      - name: Sign and verify registry artifacts
+        shell: bash
+        env:
+          IMAGE_DIGEST: ${{ needs.build.outputs.image_digest }}
+          CHART_DIGEST: ${{ needs.build.outputs.chart_digest }}
+        run: |
+          identity="https://github.com/sustainable-computing-io/kepler/.github/workflows/release.yaml@refs/tags/$RELEASE_TAG"
+          for digest in "$IMAGE_DIGEST" "$CHART_DIGEST"; do
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          done
+          for ref in "$IMG_BASE/kepler@$IMAGE_DIGEST" "$IMG_BASE/charts/kepler@$CHART_DIGEST"; do
+            cosign sign --yes "$ref"
+            cosign verify "$ref" \
+              --certificate-identity "$identity" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          done
 
       - name: Sign and verify release archives
         shell: bash
@@ -169,7 +203,7 @@ jobs:
             bin/*.tar.gz.sigstore.json
 
   release:
-    needs: sign
+    needs: [build, sign]
     permissions:
       # contents: write is required for publishing Github Releases
       # This follows Github's recommended pattern: read-only defaults with minimal job-level permissions
@@ -194,6 +228,22 @@ jobs:
             test -s "$archive"
             test -s "$archive.sigstore.json"
             cosign verify-blob "$archive" --bundle "$archive.sigstore.json" \
+              --certificate-identity "$identity" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          done
+
+      - name: Verify registry artifacts
+        shell: bash
+        env:
+          IMAGE_DIGEST: ${{ needs.build.outputs.image_digest }}
+          CHART_DIGEST: ${{ needs.build.outputs.chart_digest }}
+        run: |
+          identity="https://github.com/sustainable-computing-io/kepler/.github/workflows/release.yaml@refs/tags/$RELEASE_TAG"
+          for digest in "$IMAGE_DIGEST" "$CHART_DIGEST"; do
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          done
+          for ref in "$IMG_BASE/kepler@$IMAGE_DIGEST" "$IMG_BASE/charts/kepler@$CHART_DIGEST"; do
+            cosign verify "$ref" \
               --certificate-identity "$identity" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com
           done
