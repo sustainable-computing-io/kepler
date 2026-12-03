@@ -5,6 +5,7 @@ package redfish
 
 import (
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -364,20 +365,17 @@ func (pr *PowerReader) readPowerSubsystem(chassis *schemas.Chassis) ([]Reading, 
 	// Collect all power supply readings for this chassis
 	var readings []Reading
 	for j, powerSupply := range powerSupplies {
-		// PowerSupply carries no live readings; they are in its linked
-		// PowerSupplyMetrics resource.
-		metrics, err := powerSupply.Metrics()
+		outputWatts, inputWatts, err := pr.powerSupplyWatts(powerSupply)
 		if err != nil {
-			return nil, fmt.Errorf("failed to get metrics for power supply %s: %w", powerSupply.ID, err)
-		}
-
-		if metrics == nil {
-			pr.logger.Debug("Power supply has no metrics",
-				"chassis_id", chassis.ID, "power_supply_index", j, "member_id", powerSupply.ID)
+			// A rejected session fails every request, so let ReadAll log in again.
+			if isUnauthorized(err) {
+				return nil, fmt.Errorf("failed to read power supply %s: %w", powerSupply.ID, err)
+			}
+			pr.logger.Warn("Failed to read power supply, skipping it",
+				"chassis_id", chassis.ID, "power_supply_index", j, "member_id", powerSupply.ID, "error", err)
 			continue
 		}
 
-		outputWatts := gofish.Deref(metrics.OutputPowerWatts.Reading)
 		if outputWatts == 0 {
 			pr.logger.Debug("Power output reading is zero for power supply",
 				"chassis_id", chassis.ID, "power_supply_index", j, "member_id", powerSupply.ID)
@@ -400,7 +398,7 @@ func (pr *PowerReader) readPowerSubsystem(chassis *schemas.Chassis) ([]Reading, 
 			"member_id", powerSupply.ID,
 			"name", powerSupply.Name,
 			"power_output_watts", outputWatts,
-			"power_input_watts", gofish.Deref(metrics.InputPowerWatts.Reading))
+			"power_input_watts", inputWatts)
 	}
 
 	if len(readings) == 0 {
@@ -408,6 +406,58 @@ func (pr *PowerReader) readPowerSubsystem(chassis *schemas.Chassis) ([]Reading, 
 	}
 
 	return readings, nil
+}
+
+// powerSupplyWatts returns the output and input watts of a power supply.
+// Redfish puts the readings in the PowerSupplyMetrics resource that the power
+// supply links to. Some BMCs, and the DMTF public-rackmount mockup, instead set
+// PowerOutputWatts and PowerInputWatts on the power supply itself; those are
+// used when the metrics resource is missing or has no output reading.
+func (pr *PowerReader) powerSupplyWatts(powerSupply *schemas.PowerSupplyUnit) (output, input float64, err error) {
+	metrics, err := powerSupply.Metrics()
+	if err != nil && isUnauthorized(err) {
+		return 0, 0, err
+	}
+
+	if err == nil && metrics != nil {
+		output = gofish.Deref(metrics.OutputPowerWatts.Reading)
+		input = gofish.Deref(metrics.InputPowerWatts.Reading)
+		if output != 0 {
+			return output, input, nil
+		}
+	}
+
+	inline, inlineErr := inlinePowerSupplyWatts(powerSupply.RawData)
+	if inlineErr != nil {
+		return 0, 0, errors.Join(err, inlineErr)
+	}
+	if inline.output == nil && err != nil {
+		return 0, 0, fmt.Errorf("failed to get metrics: %w", err)
+	}
+
+	return gofish.Deref(inline.output), gofish.Deref(inline.input), nil
+}
+
+type powerSupplyReadings struct {
+	output, input *float64
+}
+
+// inlinePowerSupplyWatts decodes PowerOutputWatts and PowerInputWatts from a
+// PowerSupply resource. Both are nil when the resource does not set them.
+func inlinePowerSupplyWatts(raw []byte) (powerSupplyReadings, error) {
+	if len(raw) == 0 {
+		return powerSupplyReadings{}, nil
+	}
+
+	var ps struct {
+		PowerOutputWatts *float64
+		PowerInputWatts  *float64
+	}
+	if err := json.Unmarshal(raw, &ps); err != nil {
+		return powerSupplyReadings{}, fmt.Errorf("failed to decode power supply: %w", err)
+	}
+
+	return powerSupplyReadings{output: ps.PowerOutputWatts, input: ps.PowerInputWatts}, nil
 }
 
 // readPower attempts to read power data via deprecated Power API (fallback)
