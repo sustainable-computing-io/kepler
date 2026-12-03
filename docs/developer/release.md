@@ -32,6 +32,13 @@ The release job verifies the signatures again before it publishes the GitHub
 Release. Users verify both registry digests and pin the image digest when they
 install the chart.
 
+## Release SBOMs
+
+Syft generates SPDX software bills of materials (SBOMs) from the release
+binary and each Linux image manifest in the published image index. The
+GitHub Release includes the binary SBOM and its Cosign bundle. Quay stores
+a signed SPDX attestation for each platform image digest.
+
 ## Release Process Overview
 
 ![Release Workflow](assets/release.png)

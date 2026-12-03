@@ -388,6 +388,39 @@ helm install kepler "kepler-${VERSION}.tgz" \
 To install the chart archive from the GitHub Release instead, verify its blob
 signature and replace the chart path with `kepler-helm-${VERSION}.tgz`.
 
+### Verify release SBOMs
+
+A software bill of materials (SBOM) lists components in a release artifact.
+For a release with SBOMs, download the binary SPDX file and its matching
+`.sigstore.json` bundle. Use the same `VERSION` and `IDENTITY` values as in
+[Verify release archives](#verify-release-archives).
+
+```bash
+SBOM="kepler-${VERSION}.linux-amd64.spdx.json"
+cosign verify-blob "$SBOM" --bundle "$SBOM.sigstore.json" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+For a container image, first [verify the image index](#verify-registry-artifacts).
+Use the verified `IMAGE_DIGEST` and select the manifest for your architecture.
+The attestation contains the SPDX document and binds it to that digest.
+
+```bash
+ARCH=amd64  # Use arm64 for the ARM image.
+PLATFORM_DIGEST=$(docker buildx imagetools inspect --raw "$IMAGE@$IMAGE_DIGEST" | \
+  jq -er --arg arch "$ARCH" \
+    '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest')
+
+cosign verify-attestation --type spdxjson "$IMAGE@$PLATFORM_DIGEST" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  > image-attestations.jsonl
+
+jq -se '.[0].payload | @base64d | fromjson | .predicate' \
+  image-attestations.jsonl > "kepler-${VERSION}.linux-${ARCH}.spdx.json"
+```
+
 ### Check Deployment Status
 
 ```bash
