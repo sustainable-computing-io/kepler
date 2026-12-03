@@ -326,6 +326,101 @@ make deploy IMG_BASE=your-registry.com/yourorg VERSION=v1.0.0
 
 ## Verification
 
+### Verify release archives
+
+For a signed release, download the binary archive, Helm chart archive, and
+their matching `.sigstore.json` bundles from the same GitHub Release. Replace
+the example tag with the release you downloaded. Earlier releases have no
+signature bundles.
+
+```bash
+RELEASE_TAG=v1.2.3
+VERSION=${RELEASE_TAG#v}
+IDENTITY="https://github.com/sustainable-computing-io/kepler/.github/workflows/release.yaml@refs/tags/$RELEASE_TAG"
+
+cosign verify-blob "kepler-${VERSION}.linux-amd64.tar.gz" \
+  --bundle "kepler-${VERSION}.linux-amd64.tar.gz.sigstore.json" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+cosign verify-blob "kepler-helm-${VERSION}.tgz" \
+  --bundle "kepler-helm-${VERSION}.tgz.sigstore.json" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Use the archive that passed verification. Verify and pin the image before you
+install the chart, as shown below. These signatures do not provide Helm GPG
+provenance files, so `helm install --verify` does not check them.
+
+### Verify registry artifacts
+
+For a release with registry signatures, resolve the image tag to a digest and
+pull the OCI chart. Verify both digests against the release workflow identity.
+Replace the example tag with the release you want to install.
+
+```bash
+set -euo pipefail
+RELEASE_TAG=v1.2.3
+VERSION=${RELEASE_TAG#v}
+IDENTITY="https://github.com/sustainable-computing-io/kepler/.github/workflows/release.yaml@refs/tags/$RELEASE_TAG"
+IMAGE=quay.io/sustainable_computing_io/kepler
+CHART=quay.io/sustainable_computing_io/charts/kepler
+
+IMAGE_DIGEST=$(docker buildx imagetools inspect "$IMAGE:$RELEASE_TAG" --format '{{.Manifest.Digest}}')
+chart_output=$(helm pull "oci://$CHART" --version "$VERSION")
+[[ $chart_output =~ Digest:[[:space:]]*(sha256:[0-9a-f]{64}) ]]
+CHART_DIGEST=${BASH_REMATCH[1]}
+
+cosign verify "$IMAGE@$IMAGE_DIGEST" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+cosign verify "$CHART@$CHART_DIGEST" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+# Install the downloaded chart with the verified image digest.
+helm install kepler "kepler-${VERSION}.tgz" \
+  --set-string image.tag="$RELEASE_TAG@$IMAGE_DIGEST"
+```
+
+To install the chart archive from the GitHub Release instead, verify its blob
+signature and replace the chart path with `kepler-helm-${VERSION}.tgz`.
+
+### Verify release SBOMs
+
+A software bill of materials (SBOM) lists components in a release artifact.
+For a release with SBOMs, download the binary SPDX file and its matching
+`.sigstore.json` bundle. Use the same `VERSION` and `IDENTITY` values as in
+[Verify release archives](#verify-release-archives).
+
+```bash
+SBOM="kepler-${VERSION}.linux-amd64.spdx.json"
+cosign verify-blob "$SBOM" --bundle "$SBOM.sigstore.json" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+For a container image, first [verify the image index](#verify-registry-artifacts).
+Use the verified `IMAGE_DIGEST` and select the manifest for your architecture.
+The attestation contains the SPDX document and binds it to that digest.
+
+```bash
+ARCH=amd64  # Use arm64 for the ARM image.
+PLATFORM_DIGEST=$(docker buildx imagetools inspect --raw "$IMAGE@$IMAGE_DIGEST" | \
+  jq -er --arg arch "$ARCH" \
+    '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest')
+
+cosign verify-attestation --type spdxjson "$IMAGE@$PLATFORM_DIGEST" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  > image-attestations.jsonl
+
+jq -se '.[0].payload | @base64d | fromjson | .predicate' \
+  image-attestations.jsonl > "kepler-${VERSION}.linux-${ARCH}.spdx.json"
+```
+
 ### Check Deployment Status
 
 ```bash
