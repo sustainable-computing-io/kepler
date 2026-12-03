@@ -145,6 +145,19 @@ func TestPowerReaderReadAllLogsInAgainWhenChassisReadIsRejected(t *testing.T) {
 	assert.Equal(t, 2, server.LoginCount())
 }
 
+func TestPowerReaderReadAllLogsInAgainWhenPowerSupplyMetricsReadIsRejected(t *testing.T) {
+	server, reader := newSessionServer(t, 200)
+
+	// PS1's metrics are served, then the session dies before PS2's metrics
+	server.ExpireSessionsAfter("/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/PS1/Metrics")
+
+	chassis, err := reader.ReadAll()
+	require.NoError(t, err, "a 401 on a power supply metrics read should also trigger a re-login")
+	require.NotEmpty(t, chassis)
+	assert.Equal(t, 2, server.LoginCount())
+	assert.InDelta(t, 400.0, totalWatts(chassis), 0.001, "both power supplies should report after the re-login")
+}
+
 func TestPowerReaderReadAllKeepsReadingsWhenOneChassisIsRejected(t *testing.T) {
 	server, reader := newSessionServerWithConfig(t, testutil.ServerConfig{
 		Username:            "admin",

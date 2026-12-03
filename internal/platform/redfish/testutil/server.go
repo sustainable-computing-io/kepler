@@ -49,6 +49,9 @@ const (
 	ErrorMissingBothAPIs       ErrorType = "missing_both_apis"
 	ErrorInternalServer        ErrorType = "internal_server"
 	ErrorBadJSON               ErrorType = "bad_json"
+	// ErrorMissingPowerSupplyMetrics serves the power supplies but not their
+	// PowerSupplyMetrics resources
+	ErrorMissingPowerSupplyMetrics ErrorType = "missing_power_supply_metrics"
 )
 
 // Server represents a mock Redfish BMC server
@@ -299,6 +302,10 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 		s.handleIndividualPowerSupply(w, r, "PS1")
 	case "/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/PS2":
 		s.handleIndividualPowerSupply(w, r, "PS2")
+	case "/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/PS1/Metrics":
+		s.handlePowerSupplyMetrics(w, r, "PS1")
+	case "/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/PS2/Metrics":
+		s.handlePowerSupplyMetrics(w, r, "PS2")
 	default:
 		s.mutex.RLock()
 		rejectedChassis := s.config.RejectedChassis
@@ -682,10 +689,6 @@ func (s *Server) handlePowerSupplies(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mutex.RLock()
-	powerWatts := s.config.PowerWatts
-	s.mutex.RUnlock()
-
 	// PowerSupplies collection - return collection of PowerSupply objects
 	response := map[string]any{
 		"@odata.context":      "/redfish/v1/$metadata#PowerSupplyCollection.PowerSupplyCollection",
@@ -706,9 +709,7 @@ func (s *Server) handlePowerSupplies(w http.ResponseWriter, r *http.Request) {
 				},
 				"PowerSupplyType":    "AC",
 				"PowerCapacityWatts": 750.0,
-				"PowerOutputWatts":   powerWatts,       // Each PSU reports the total chassis power for consistency
-				"PowerInputWatts":    powerWatts / 0.9, // Account for 90% efficiency
-				"EfficiencyPercent":  90.0,
+				"Metrics":            map[string]any{"@odata.id": "/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/PS1/Metrics"},
 				"Manufacturer":       "Generic",
 				"Model":              "PSU-750W",
 				"SerialNumber":       "SN123456",
@@ -726,9 +727,7 @@ func (s *Server) handlePowerSupplies(w http.ResponseWriter, r *http.Request) {
 				},
 				"PowerSupplyType":    "AC",
 				"PowerCapacityWatts": 750.0,
-				"PowerOutputWatts":   powerWatts,       // Each PSU reports the total chassis power for consistency
-				"PowerInputWatts":    powerWatts / 0.9, // Account for 90% efficiency
-				"EfficiencyPercent":  90.0,
+				"Metrics":            map[string]any{"@odata.id": "/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/PS2/Metrics"},
 				"Manufacturer":       "Generic",
 				"Model":              "PSU-750W",
 				"SerialNumber":       "SN654321",
@@ -760,22 +759,18 @@ func (s *Server) handleIndividualPowerSupply(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	s.mutex.RLock()
-	powerWatts := s.config.PowerWatts
-	s.mutex.RUnlock()
-
 	// Inline individual PowerSupply response (avoiding unused function)
 	response := map[string]any{
-		"@odata.context":       "/redfish/v1/$metadata#PowerSupply.PowerSupply",
-		"@odata.type":          "#PowerSupply.v1_6_0.PowerSupply",
-		"@odata.id":            fmt.Sprintf("/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/%s", powerSupplyID),
-		"Id":                   powerSupplyID,
-		"Name":                 fmt.Sprintf("Power Supply %s", powerSupplyID),
-		"MemberId":             powerSupplyID,
-		"PowerInputWatts":      powerWatts / 0.9, // Account for 90% efficiency
-		"PowerOutputWatts":     powerWatts,       // Each PSU reports the total chassis power for consistency
-		"PowerCapacityWatts":   750.0,
-		"EfficiencyPercent":    90.0,
+		"@odata.context":     "/redfish/v1/$metadata#PowerSupply.PowerSupply",
+		"@odata.type":        "#PowerSupply.v1_6_0.PowerSupply",
+		"@odata.id":          fmt.Sprintf("/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/%s", powerSupplyID),
+		"Id":                 powerSupplyID,
+		"Name":               fmt.Sprintf("Power Supply %s", powerSupplyID),
+		"MemberId":           powerSupplyID,
+		"PowerCapacityWatts": 750.0,
+		"Metrics": map[string]any{
+			"@odata.id": fmt.Sprintf("/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/%s/Metrics", powerSupplyID),
+		},
 		"HotPluggable":         true,
 		"PowerSupplyType":      "AC",
 		"LineInputVoltageType": "ACHighLine",
@@ -788,6 +783,51 @@ func (s *Server) handleIndividualPowerSupply(w http.ResponseWriter, r *http.Requ
 		"Model":        fmt.Sprintf("PSU-%s-750W", powerSupplyID),
 		"SerialNumber": fmt.Sprintf("SN%s123456", powerSupplyID),
 		"PartNumber":   fmt.Sprintf("PN%s-750", powerSupplyID),
+	}
+	_ = json.NewEncoder(w).Encode(response)
+}
+
+// handlePowerSupplyMetrics handles the PowerSupplyMetrics endpoint of a power supply.
+func (s *Server) handlePowerSupplyMetrics(w http.ResponseWriter, r *http.Request, powerSupplyID string) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	// Track that PowerSubsystem API was called
+	s.trackAPICall("PowerSubsystem")
+
+	// Check if PowerSubsystem should be disabled for fallback testing
+	if s.config.ForceFallback || s.config.ForceError == ErrorMissingPowerSubsystem || s.config.ForceError == ErrorMissingBothAPIs {
+		http.NotFound(w, r)
+		return
+	}
+
+	if s.config.ForceError == ErrorBadJSON {
+		_, _ = w.Write([]byte("{invalid json"))
+		return
+	}
+
+	s.mutex.RLock()
+	powerWatts := s.config.PowerWatts
+	s.mutex.RUnlock()
+
+	if s.config.ForceError == ErrorMissingPowerSupplyMetrics {
+		http.NotFound(w, r)
+		return
+	}
+
+	uri := fmt.Sprintf("/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/%s/Metrics", powerSupplyID)
+	response := map[string]any{
+		"@odata.context": "/redfish/v1/$metadata#PowerSupplyMetrics.PowerSupplyMetrics",
+		"@odata.type":    "#PowerSupplyMetrics.v1_1_0.PowerSupplyMetrics",
+		"@odata.id":      uri,
+		"Id":             "Metrics",
+		"Name":           fmt.Sprintf("Power Supply %s Metrics", powerSupplyID),
+		// Each PSU reports the total chassis power for consistency.
+		"OutputPowerWatts": map[string]any{"DataSourceUri": uri, "Reading": powerWatts},
+		// Account for 90% efficiency.
+		"InputPowerWatts": map[string]any{"DataSourceUri": uri, "Reading": powerWatts / 0.9},
 	}
 	_ = json.NewEncoder(w).Encode(response)
 }
