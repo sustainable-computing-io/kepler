@@ -748,8 +748,8 @@ func (s *Server) handlePowerSupplies(w http.ResponseWriter, r *http.Request) {
 		s.mutex.RUnlock()
 
 		for _, member := range response["Members"].([]map[string]any) {
-			member["PowerOutputWatts"] = powerWatts
-			member["PowerInputWatts"] = powerWatts / 0.9
+			member["PowerOutputWatts"] = powerWatts      // Each PSU reports the total chassis power for consistency
+			member["PowerInputWatts"] = powerWatts / 0.9 // Account for 90% efficiency
 		}
 	}
 
@@ -808,14 +808,14 @@ func (s *Server) handleIndividualPowerSupply(w http.ResponseWriter, r *http.Requ
 		powerWatts := s.config.PowerWatts
 		s.mutex.RUnlock()
 
-		response["PowerOutputWatts"] = powerWatts
-		response["PowerInputWatts"] = powerWatts / 0.9
+		response["PowerOutputWatts"] = powerWatts      // Each PSU reports the total chassis power for consistency
+		response["PowerInputWatts"] = powerWatts / 0.9 // Account for 90% efficiency
 	}
 
 	_ = json.NewEncoder(w).Encode(response)
 }
 
-// handlePowerSupplyMetrics handles the PowerSupplyMetrics endpoint of a power supply.
+// handlePowerSupplyMetrics handles the PowerSupplyMetrics endpoint of a power supply
 func (s *Server) handlePowerSupplyMetrics(w http.ResponseWriter, r *http.Request, powerSupplyID string) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -852,15 +852,13 @@ func (s *Server) handlePowerSupplyMetrics(w http.ResponseWriter, r *http.Request
 
 	uri := fmt.Sprintf("/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/%s/Metrics", powerSupplyID)
 	response := map[string]any{
-		"@odata.context": "/redfish/v1/$metadata#PowerSupplyMetrics.PowerSupplyMetrics",
-		"@odata.type":    "#PowerSupplyMetrics.v1_1_0.PowerSupplyMetrics",
-		"@odata.id":      uri,
-		"Id":             "Metrics",
-		"Name":           fmt.Sprintf("Power Supply %s Metrics", powerSupplyID),
-		// Each PSU reports the total chassis power for consistency.
-		"OutputPowerWatts": map[string]any{"DataSourceUri": uri, "Reading": powerWatts},
-		// Account for 90% efficiency.
-		"InputPowerWatts": map[string]any{"DataSourceUri": uri, "Reading": powerWatts / 0.9},
+		"@odata.context":   "/redfish/v1/$metadata#PowerSupplyMetrics.PowerSupplyMetrics",
+		"@odata.type":      "#PowerSupplyMetrics.v1_1_0.PowerSupplyMetrics",
+		"@odata.id":        uri,
+		"Id":               "Metrics",
+		"Name":             fmt.Sprintf("Power Supply %s Metrics", powerSupplyID),
+		"OutputPowerWatts": map[string]any{"DataSourceUri": uri, "Reading": powerWatts},       // Each PSU reports the total chassis power for consistency
+		"InputPowerWatts":  map[string]any{"DataSourceUri": uri, "Reading": powerWatts / 0.9}, // Account for 90% efficiency
 	}
 	_ = json.NewEncoder(w).Encode(response)
 }
