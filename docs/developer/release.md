@@ -23,6 +23,22 @@ Sigstore Cosign. Each archive has a matching `.sigstore.json` bundle. The
 signing job verifies both bundles. The release job verifies them again after
 it downloads the signed artifacts. A failed check stops release publication.
 
+## Registry signatures
+
+The build records the digest of the published multi-architecture image index
+and the digest of the OCI Helm chart. The signing job signs and verifies both
+digests with keyless Cosign.
+The release job verifies the signatures again before it publishes the GitHub
+Release. Users verify both registry digests and pin the image digest when they
+install the chart.
+
+## Release SBOMs
+
+Syft generates SPDX software bills of materials (SBOMs) from the release
+binary and each Linux image manifest in the published image index. The
+GitHub Release includes the binary SBOM and its Cosign bundle. Quay stores
+a signed SPDX attestation for each platform image digest.
+
 ## Release Process Overview
 
 ![Release Workflow](assets/release.png)
