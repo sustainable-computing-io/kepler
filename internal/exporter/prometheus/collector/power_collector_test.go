@@ -1088,12 +1088,6 @@ func TestTerminatedContainerExport(t *testing.T) {
 			map[string]string{"state": "running"})
 		assertMetricExists(t, registry, "kepler_container_cpu_watts",
 			map[string]string{"state": "terminated"})
-
-		// Also verify for seconds metrics
-		assertMetricExists(t, registry, "kepler_container_cpu_seconds_total",
-			map[string]string{"state": "running"})
-		assertMetricExists(t, registry, "kepler_container_cpu_seconds_total",
-			map[string]string{"state": "terminated"})
 	})
 
 	t.Run("Terminated Container GPU Metrics", func(t *testing.T) {

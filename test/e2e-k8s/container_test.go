@@ -134,6 +134,8 @@ func TestContainerMetricsNonNegative(t *testing.T) {
 		Assess("kepler_container_cpu_seconds_total values are non-negative", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
 			snapshot := takeSnapshot(t)
 			metrics := snapshot.GetAllWithName("kepler_container_cpu_seconds_total")
+			require.NotEmpty(t, metrics,
+				"kepler_container_cpu_seconds_total metric should exist")
 			for _, m := range metrics {
 				assert.GreaterOrEqual(t, m.Value, float64(0),
 					"Container seconds should be >= 0 (container_id=%s)", m.Labels["container_id"])
