@@ -33,6 +33,12 @@ type ServerConfig struct {
 	// RejectedChassis adds a second chassis "2" whose power reads always
 	// fail with 401, like a chassis the BMC account can't read
 	RejectedChassis bool
+	// InlinePowerSupplyWatts sets PowerOutputWatts and PowerInputWatts on the
+	// power supplies themselves, like the DMTF public-rackmount mockup
+	InlinePowerSupplyWatts bool
+	// FailingPowerSupplyMetrics is the ID of a power supply whose
+	// PowerSupplyMetrics resource returns HTTP 500
+	FailingPowerSupplyMetrics string
 }
 
 // ErrorType represents different error scenarios
@@ -735,6 +741,18 @@ func (s *Server) handlePowerSupplies(w http.ResponseWriter, r *http.Request) {
 			},
 		},
 	}
+
+	if s.config.InlinePowerSupplyWatts {
+		s.mutex.RLock()
+		powerWatts := s.config.PowerWatts
+		s.mutex.RUnlock()
+
+		for _, member := range response["Members"].([]map[string]any) {
+			member["PowerOutputWatts"] = powerWatts
+			member["PowerInputWatts"] = powerWatts / 0.9
+		}
+	}
+
 	_ = json.NewEncoder(w).Encode(response)
 }
 
@@ -784,6 +802,16 @@ func (s *Server) handleIndividualPowerSupply(w http.ResponseWriter, r *http.Requ
 		"SerialNumber": fmt.Sprintf("SN%s123456", powerSupplyID),
 		"PartNumber":   fmt.Sprintf("PN%s-750", powerSupplyID),
 	}
+
+	if s.config.InlinePowerSupplyWatts {
+		s.mutex.RLock()
+		powerWatts := s.config.PowerWatts
+		s.mutex.RUnlock()
+
+		response["PowerOutputWatts"] = powerWatts
+		response["PowerInputWatts"] = powerWatts / 0.9
+	}
+
 	_ = json.NewEncoder(w).Encode(response)
 }
 
@@ -814,6 +842,11 @@ func (s *Server) handlePowerSupplyMetrics(w http.ResponseWriter, r *http.Request
 
 	if s.config.ForceError == ErrorMissingPowerSupplyMetrics {
 		http.NotFound(w, r)
+		return
+	}
+
+	if powerSupplyID == s.config.FailingPowerSupplyMetrics {
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
 

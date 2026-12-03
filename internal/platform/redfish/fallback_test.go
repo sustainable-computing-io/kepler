@@ -75,6 +75,22 @@ func TestPowerReaderFallbackToPowerAPI(t *testing.T) {
 			powerSubsystemCalls: true, // Should try PowerSubsystem first
 			powerCalls:          true, // Then fallback to Power API
 		},
+	}, {
+		name: "InlinePowerSupplyWatts - Should read watts from the power supply",
+		config: testutil.ServerConfig{
+			Username:               "admin",
+			Password:               "password",
+			PowerWatts:             225.0,
+			EnableAuth:             true,
+			ForceError:             testutil.ErrorMissingPowerSupplyMetrics,
+			InlinePowerSupplyWatts: true, // PowerOutputWatts on the power supply, as in the DMTF mockup
+		},
+		expect: expectation{
+			sourceType:          PowerSupplySource,
+			logMessage:          "Successfully read power from power supply",
+			powerSubsystemCalls: true,
+			powerCalls:          false,
+		},
 	}}
 
 	for _, tc := range tt {
@@ -529,4 +545,36 @@ func TestPowerReaderStrategyConsistency(t *testing.T) {
 	// This will fail because we're forcing PowerSubsystem error but strategy is locked
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no chassis with valid power readings found")
+}
+
+func TestPowerReaderSkipsPowerSupplyWithFailingMetrics(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+
+	server := testutil.NewServer(testutil.ServerConfig{
+		Username:                  "admin",
+		Password:                  "password",
+		PowerWatts:                200.0,
+		EnableAuth:                true,
+		FailingPowerSupplyMetrics: "PS2",
+	})
+	defer server.Close()
+
+	powerReader := NewPowerReader(&redfishcfg.BMCDetail{
+		Endpoint: server.URL(),
+		Username: "admin",
+		Password: "password",
+		Insecure: true,
+	}, 30*time.Second, logger)
+	require.NoError(t, powerReader.Init())
+	defer powerReader.Close()
+
+	chassisList, err := powerReader.ReadAll()
+	require.NoError(t, err)
+	require.Len(t, chassisList, 1)
+	require.Len(t, chassisList[0].Readings, 1, "PS2 should be skipped, PS1 kept")
+
+	reading := chassisList[0].Readings[0]
+	assert.Equal(t, "PS1", reading.SourceID)
+	assert.Equal(t, PowerSupplySource, reading.SourceType)
+	assert.Equal(t, Power(200.0)*device.Watt, reading.Power)
 }
