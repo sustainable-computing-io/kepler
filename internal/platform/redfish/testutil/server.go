@@ -33,12 +33,18 @@ type ServerConfig struct {
 	// RejectedChassis adds a second chassis "2" whose power reads always
 	// fail with 401, like a chassis the BMC account can't read
 	RejectedChassis bool
-	// InlinePowerSupplyWatts sets PowerOutputWatts and PowerInputWatts on the
-	// power supplies themselves, like the DMTF public-rackmount mockup
+	// InlinePowerSupplyWatts drops the power supplies' Metrics links and sets
+	// PowerOutputWatts and PowerInputWatts on them instead, like the DMTF
+	// public-rackmount mockup
 	InlinePowerSupplyWatts bool
 	// FailingPowerSupplyMetrics is the ID of a power supply whose
-	// PowerSupplyMetrics resource returns HTTP 500
+	// PowerSupplyMetrics resource returns HTTP 500. Change it with
+	// SetFailingPowerSupplyMetrics.
 	FailingPowerSupplyMetrics string
+	// StalePowerSupplyWatts, when set, adds a PowerOutputWatts of this value to
+	// the power supplies while keeping their Metrics links, like a BMC whose
+	// power supply fields lag behind PowerSupplyMetrics
+	StalePowerSupplyWatts float64
 }
 
 // ErrorType represents different error scenarios
@@ -123,6 +129,14 @@ func (s *Server) SetPowerWatts(watts float64) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	s.config.PowerWatts = watts
+}
+
+// SetFailingPowerSupplyMetrics makes the PowerSupplyMetrics resource of the
+// given power supply return HTTP 500. An empty ID serves all of them again.
+func (s *Server) SetFailingPowerSupplyMetrics(powerSupplyID string) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.config.FailingPowerSupplyMetrics = powerSupplyID
 }
 
 // SetError forces a specific error scenario
@@ -748,8 +762,15 @@ func (s *Server) handlePowerSupplies(w http.ResponseWriter, r *http.Request) {
 		s.mutex.RUnlock()
 
 		for _, member := range response["Members"].([]map[string]any) {
+			delete(member, "Metrics")
 			member["PowerOutputWatts"] = powerWatts      // Each PSU reports the total chassis power for consistency
 			member["PowerInputWatts"] = powerWatts / 0.9 // Account for 90% efficiency
+		}
+	}
+
+	if s.config.StalePowerSupplyWatts != 0 {
+		for _, member := range response["Members"].([]map[string]any) {
+			member["PowerOutputWatts"] = s.config.StalePowerSupplyWatts
 		}
 	}
 
@@ -808,6 +829,7 @@ func (s *Server) handleIndividualPowerSupply(w http.ResponseWriter, r *http.Requ
 		powerWatts := s.config.PowerWatts
 		s.mutex.RUnlock()
 
+		delete(response, "Metrics")
 		response["PowerOutputWatts"] = powerWatts      // Each PSU reports the total chassis power for consistency
 		response["PowerInputWatts"] = powerWatts / 0.9 // Account for 90% efficiency
 	}
@@ -845,7 +867,11 @@ func (s *Server) handlePowerSupplyMetrics(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if powerSupplyID == s.config.FailingPowerSupplyMetrics {
+	s.mutex.RLock()
+	failing := s.config.FailingPowerSupplyMetrics
+	s.mutex.RUnlock()
+
+	if powerSupplyID == failing {
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}

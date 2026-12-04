@@ -82,8 +82,7 @@ func TestPowerReaderFallbackToPowerAPI(t *testing.T) {
 			Password:               "password",
 			PowerWatts:             225.0,
 			EnableAuth:             true,
-			ForceError:             testutil.ErrorMissingPowerSupplyMetrics,
-			InlinePowerSupplyWatts: true, // PowerOutputWatts on the power supply, as in the DMTF mockup
+			InlinePowerSupplyWatts: true, // No Metrics link, PowerOutputWatts on the power supply, as in the DMTF mockup
 		},
 		expect: expectation{
 			sourceType:          PowerSupplySource,
@@ -547,7 +546,37 @@ func TestPowerReaderStrategyConsistency(t *testing.T) {
 	assert.Contains(t, err.Error(), "no chassis with valid power readings found")
 }
 
-func TestPowerReaderSkipsPowerSupplyWithFailingMetrics(t *testing.T) {
+func TestPowerReaderFailsChassisWhenPowerSupplyMetricsFail(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+
+	server := testutil.NewServer(testutil.ServerConfig{
+		Username:   "admin",
+		Password:   "password",
+		PowerWatts: 200.0,
+		EnableAuth: true,
+	})
+	defer server.Close()
+
+	powerReader := NewPowerReader(&redfishcfg.BMCDetail{
+		Endpoint: server.URL(),
+		Username: "admin",
+		Password: "password",
+		Insecure: true,
+	}, 30*time.Second, logger)
+	require.NoError(t, powerReader.Init())
+	defer powerReader.Close()
+	require.Equal(t, PowerSubsystemStrategy, powerReader.strategy)
+
+	// PS2 starts failing after Init picked PowerSubsystem. Reporting PS1 alone
+	// would understate the chassis power, so the chassis is dropped.
+	server.SetFailingPowerSupplyMetrics("PS2")
+
+	chassisList, err := powerReader.ReadAll()
+	require.Error(t, err)
+	assert.Empty(t, chassisList)
+}
+
+func TestPowerReaderInitFallsBackWhenPowerSupplyMetricsFail(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 
 	server := testutil.NewServer(testutil.ServerConfig{
@@ -567,14 +596,49 @@ func TestPowerReaderSkipsPowerSupplyWithFailingMetrics(t *testing.T) {
 	}, 30*time.Second, logger)
 	require.NoError(t, powerReader.Init())
 	defer powerReader.Close()
+	assert.Equal(t, PowerStrategy, powerReader.strategy)
 
 	chassisList, err := powerReader.ReadAll()
 	require.NoError(t, err)
 	require.Len(t, chassisList, 1)
-	require.Len(t, chassisList[0].Readings, 1, "PS2 should be skipped, PS1 kept")
+	require.Len(t, chassisList[0].Readings, 1)
+	assert.Equal(t, PowerControlSource, chassisList[0].Readings[0].SourceType)
+	assert.Equal(t, Power(200.0)*device.Watt, chassisList[0].Readings[0].Power)
+}
 
-	reading := chassisList[0].Readings[0]
-	assert.Equal(t, "PS1", reading.SourceID)
-	assert.Equal(t, PowerSupplySource, reading.SourceType)
-	assert.Equal(t, Power(200.0)*device.Watt, reading.Power)
+func TestPowerReaderUsesPowerSupplyMetricsEvenWhenZero(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+
+	server := testutil.NewServer(testutil.ServerConfig{
+		Username:              "admin",
+		Password:              "password",
+		PowerWatts:            200.0,
+		EnableAuth:            true,
+		StalePowerSupplyWatts: 300.0,
+	})
+	defer server.Close()
+
+	powerReader := NewPowerReader(&redfishcfg.BMCDetail{
+		Endpoint: server.URL(),
+		Username: "admin",
+		Password: "password",
+		Insecure: true,
+	}, 30*time.Second, logger)
+	require.NoError(t, powerReader.Init())
+	defer powerReader.Close()
+
+	chassisList, err := powerReader.ReadAll()
+	require.NoError(t, err)
+	require.Len(t, chassisList, 1)
+	for _, reading := range chassisList[0].Readings {
+		assert.Equal(t, Power(200.0)*device.Watt, reading.Power, "reading from PowerSupplyMetrics, not the stale PowerOutputWatts")
+	}
+
+	// The supplies go idle. PowerSupplyMetrics reads 0, so they are skipped
+	// instead of reporting the stale 300 W from the power supply resource.
+	server.SetPowerWatts(0)
+
+	chassisList, err = powerReader.ReadAll()
+	require.Error(t, err)
+	assert.Empty(t, chassisList)
 }

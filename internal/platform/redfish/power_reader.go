@@ -367,13 +367,9 @@ func (pr *PowerReader) readPowerSubsystem(chassis *schemas.Chassis) ([]Reading, 
 	for j, powerSupply := range powerSupplies {
 		outputWatts, inputWatts, err := pr.powerSupplyWatts(powerSupply)
 		if err != nil {
-			// A rejected session fails every request, so let ReadAll log in again
-			if isUnauthorized(err) {
-				return nil, fmt.Errorf("failed to read power supply %s: %w", powerSupply.ID, err)
-			}
-			pr.logger.Warn("Failed to read power supply, skipping it",
-				"chassis_id", chassis.ID, "power_supply_index", j, "member_id", powerSupply.ID, "error", err)
-			continue
+			// Fail the chassis rather than report part of its power. %w keeps a
+			// 401 visible to isUnauthorized so ReadAll logs in again.
+			return nil, fmt.Errorf("failed to read power supply %s: %w", powerSupply.ID, err)
 		}
 
 		if outputWatts == 0 {
@@ -410,29 +406,21 @@ func (pr *PowerReader) readPowerSubsystem(chassis *schemas.Chassis) ([]Reading, 
 
 // powerSupplyWatts returns the output and input watts of a power supply.
 // Redfish puts the readings in the PowerSupplyMetrics resource that the power
-// supply links to. Some BMCs, and the DMTF public-rackmount mockup, instead set
-// PowerOutputWatts and PowerInputWatts on the power supply itself. Those are
-// used when the metrics resource is missing or has no output reading.
+// supply links to, and that reading is used whenever the link exists. Some
+// BMCs, and the DMTF public-rackmount mockup, have no metrics link and set
+// PowerOutputWatts and PowerInputWatts on the power supply itself instead.
 func (pr *PowerReader) powerSupplyWatts(powerSupply *schemas.PowerSupplyUnit) (output, input float64, err error) {
 	metrics, err := powerSupply.Metrics()
-	if err != nil && isUnauthorized(err) {
-		return 0, 0, err
-	}
-
-	if err == nil && metrics != nil {
-		output = gofish.Deref(metrics.OutputPowerWatts.Reading)
-		input = gofish.Deref(metrics.InputPowerWatts.Reading)
-		if output != 0 {
-			return output, input, nil
-		}
-	}
-
-	inline, inlineErr := inlinePowerSupplyWatts(powerSupply.RawData)
-	if inlineErr != nil {
-		return 0, 0, errors.Join(err, inlineErr)
-	}
-	if inline.output == nil && err != nil {
+	if err != nil {
 		return 0, 0, fmt.Errorf("failed to get metrics: %w", err)
+	}
+	if metrics != nil {
+		return gofish.Deref(metrics.OutputPowerWatts.Reading), gofish.Deref(metrics.InputPowerWatts.Reading), nil
+	}
+
+	inline, err := inlinePowerSupplyWatts(powerSupply.RawData)
+	if err != nil {
+		return 0, 0, err
 	}
 
 	return gofish.Deref(inline.output), gofish.Deref(inline.input), nil
