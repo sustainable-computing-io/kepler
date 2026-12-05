@@ -33,6 +33,18 @@ type ServerConfig struct {
 	// RejectedChassis adds a second chassis "2" whose power reads always
 	// fail with 401, like a chassis the BMC account can't read
 	RejectedChassis bool
+	// InlinePowerSupplyWatts drops the power supplies' Metrics links and sets
+	// PowerOutputWatts and PowerInputWatts on them instead, like the DMTF
+	// public-rackmount mockup
+	InlinePowerSupplyWatts bool
+	// FailingPowerSupplyMetrics is the ID of a power supply whose
+	// PowerSupplyMetrics resource returns HTTP 500. Change it with
+	// SetFailingPowerSupplyMetrics.
+	FailingPowerSupplyMetrics string
+	// StalePowerSupplyWatts, when set, adds a PowerOutputWatts of this value to
+	// the power supplies while keeping their Metrics links, like a BMC whose
+	// power supply fields lag behind PowerSupplyMetrics
+	StalePowerSupplyWatts float64
 }
 
 // ErrorType represents different error scenarios
@@ -49,6 +61,9 @@ const (
 	ErrorMissingBothAPIs       ErrorType = "missing_both_apis"
 	ErrorInternalServer        ErrorType = "internal_server"
 	ErrorBadJSON               ErrorType = "bad_json"
+	// ErrorMissingPowerSupplyMetrics serves the power supplies but not their
+	// PowerSupplyMetrics resources
+	ErrorMissingPowerSupplyMetrics ErrorType = "missing_power_supply_metrics"
 )
 
 // Server represents a mock Redfish BMC server
@@ -114,6 +129,14 @@ func (s *Server) SetPowerWatts(watts float64) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	s.config.PowerWatts = watts
+}
+
+// SetFailingPowerSupplyMetrics makes the PowerSupplyMetrics resource of the
+// given power supply return HTTP 500. An empty ID serves all of them again.
+func (s *Server) SetFailingPowerSupplyMetrics(powerSupplyID string) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.config.FailingPowerSupplyMetrics = powerSupplyID
 }
 
 // SetError forces a specific error scenario
@@ -299,6 +322,10 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 		s.handleIndividualPowerSupply(w, r, "PS1")
 	case "/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/PS2":
 		s.handleIndividualPowerSupply(w, r, "PS2")
+	case "/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/PS1/Metrics":
+		s.handlePowerSupplyMetrics(w, r, "PS1")
+	case "/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/PS2/Metrics":
+		s.handlePowerSupplyMetrics(w, r, "PS2")
 	default:
 		s.mutex.RLock()
 		rejectedChassis := s.config.RejectedChassis
@@ -682,10 +709,6 @@ func (s *Server) handlePowerSupplies(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mutex.RLock()
-	powerWatts := s.config.PowerWatts
-	s.mutex.RUnlock()
-
 	// PowerSupplies collection - return collection of PowerSupply objects
 	response := map[string]any{
 		"@odata.context":      "/redfish/v1/$metadata#PowerSupplyCollection.PowerSupplyCollection",
@@ -706,9 +729,7 @@ func (s *Server) handlePowerSupplies(w http.ResponseWriter, r *http.Request) {
 				},
 				"PowerSupplyType":    "AC",
 				"PowerCapacityWatts": 750.0,
-				"PowerOutputWatts":   powerWatts,       // Each PSU reports the total chassis power for consistency
-				"PowerInputWatts":    powerWatts / 0.9, // Account for 90% efficiency
-				"EfficiencyPercent":  90.0,
+				"Metrics":            map[string]any{"@odata.id": "/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/PS1/Metrics"},
 				"Manufacturer":       "Generic",
 				"Model":              "PSU-750W",
 				"SerialNumber":       "SN123456",
@@ -726,9 +747,7 @@ func (s *Server) handlePowerSupplies(w http.ResponseWriter, r *http.Request) {
 				},
 				"PowerSupplyType":    "AC",
 				"PowerCapacityWatts": 750.0,
-				"PowerOutputWatts":   powerWatts,       // Each PSU reports the total chassis power for consistency
-				"PowerInputWatts":    powerWatts / 0.9, // Account for 90% efficiency
-				"EfficiencyPercent":  90.0,
+				"Metrics":            map[string]any{"@odata.id": "/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/PS2/Metrics"},
 				"Manufacturer":       "Generic",
 				"Model":              "PSU-750W",
 				"SerialNumber":       "SN654321",
@@ -736,6 +755,25 @@ func (s *Server) handlePowerSupplies(w http.ResponseWriter, r *http.Request) {
 			},
 		},
 	}
+
+	if s.config.InlinePowerSupplyWatts {
+		s.mutex.RLock()
+		powerWatts := s.config.PowerWatts
+		s.mutex.RUnlock()
+
+		for _, member := range response["Members"].([]map[string]any) {
+			delete(member, "Metrics")
+			member["PowerOutputWatts"] = powerWatts      // Each PSU reports the total chassis power for consistency
+			member["PowerInputWatts"] = powerWatts / 0.9 // Account for 90% efficiency
+		}
+	}
+
+	if s.config.StalePowerSupplyWatts != 0 {
+		for _, member := range response["Members"].([]map[string]any) {
+			member["PowerOutputWatts"] = s.config.StalePowerSupplyWatts
+		}
+	}
+
 	_ = json.NewEncoder(w).Encode(response)
 }
 
@@ -760,22 +798,18 @@ func (s *Server) handleIndividualPowerSupply(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	s.mutex.RLock()
-	powerWatts := s.config.PowerWatts
-	s.mutex.RUnlock()
-
 	// Inline individual PowerSupply response (avoiding unused function)
 	response := map[string]any{
-		"@odata.context":       "/redfish/v1/$metadata#PowerSupply.PowerSupply",
-		"@odata.type":          "#PowerSupply.v1_6_0.PowerSupply",
-		"@odata.id":            fmt.Sprintf("/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/%s", powerSupplyID),
-		"Id":                   powerSupplyID,
-		"Name":                 fmt.Sprintf("Power Supply %s", powerSupplyID),
-		"MemberId":             powerSupplyID,
-		"PowerInputWatts":      powerWatts / 0.9, // Account for 90% efficiency
-		"PowerOutputWatts":     powerWatts,       // Each PSU reports the total chassis power for consistency
-		"PowerCapacityWatts":   750.0,
-		"EfficiencyPercent":    90.0,
+		"@odata.context":     "/redfish/v1/$metadata#PowerSupply.PowerSupply",
+		"@odata.type":        "#PowerSupply.v1_6_0.PowerSupply",
+		"@odata.id":          fmt.Sprintf("/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/%s", powerSupplyID),
+		"Id":                 powerSupplyID,
+		"Name":               fmt.Sprintf("Power Supply %s", powerSupplyID),
+		"MemberId":           powerSupplyID,
+		"PowerCapacityWatts": 750.0,
+		"Metrics": map[string]any{
+			"@odata.id": fmt.Sprintf("/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/%s/Metrics", powerSupplyID),
+		},
 		"HotPluggable":         true,
 		"PowerSupplyType":      "AC",
 		"LineInputVoltageType": "ACHighLine",
@@ -788,6 +822,69 @@ func (s *Server) handleIndividualPowerSupply(w http.ResponseWriter, r *http.Requ
 		"Model":        fmt.Sprintf("PSU-%s-750W", powerSupplyID),
 		"SerialNumber": fmt.Sprintf("SN%s123456", powerSupplyID),
 		"PartNumber":   fmt.Sprintf("PN%s-750", powerSupplyID),
+	}
+
+	if s.config.InlinePowerSupplyWatts {
+		s.mutex.RLock()
+		powerWatts := s.config.PowerWatts
+		s.mutex.RUnlock()
+
+		delete(response, "Metrics")
+		response["PowerOutputWatts"] = powerWatts      // Each PSU reports the total chassis power for consistency
+		response["PowerInputWatts"] = powerWatts / 0.9 // Account for 90% efficiency
+	}
+
+	_ = json.NewEncoder(w).Encode(response)
+}
+
+// handlePowerSupplyMetrics handles the PowerSupplyMetrics endpoint of a power supply
+func (s *Server) handlePowerSupplyMetrics(w http.ResponseWriter, r *http.Request, powerSupplyID string) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	// Track that PowerSubsystem API was called
+	s.trackAPICall("PowerSubsystem")
+
+	// Check if PowerSubsystem should be disabled for fallback testing
+	if s.config.ForceFallback || s.config.ForceError == ErrorMissingPowerSubsystem || s.config.ForceError == ErrorMissingBothAPIs {
+		http.NotFound(w, r)
+		return
+	}
+
+	if s.config.ForceError == ErrorBadJSON {
+		_, _ = w.Write([]byte("{invalid json"))
+		return
+	}
+
+	s.mutex.RLock()
+	powerWatts := s.config.PowerWatts
+	s.mutex.RUnlock()
+
+	if s.config.ForceError == ErrorMissingPowerSupplyMetrics {
+		http.NotFound(w, r)
+		return
+	}
+
+	s.mutex.RLock()
+	failing := s.config.FailingPowerSupplyMetrics
+	s.mutex.RUnlock()
+
+	if powerSupplyID == failing {
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+
+	uri := fmt.Sprintf("/redfish/v1/Chassis/1/PowerSubsystem/PowerSupplies/%s/Metrics", powerSupplyID)
+	response := map[string]any{
+		"@odata.context":   "/redfish/v1/$metadata#PowerSupplyMetrics.PowerSupplyMetrics",
+		"@odata.type":      "#PowerSupplyMetrics.v1_1_0.PowerSupplyMetrics",
+		"@odata.id":        uri,
+		"Id":               "Metrics",
+		"Name":             fmt.Sprintf("Power Supply %s Metrics", powerSupplyID),
+		"OutputPowerWatts": map[string]any{"DataSourceUri": uri, "Reading": powerWatts},       // Each PSU reports the total chassis power for consistency
+		"InputPowerWatts":  map[string]any{"DataSourceUri": uri, "Reading": powerWatts / 0.9}, // Account for 90% efficiency
 	}
 	_ = json.NewEncoder(w).Encode(response)
 }

@@ -60,6 +60,36 @@ func TestPowerReaderFallbackToPowerAPI(t *testing.T) {
 			powerSubsystemCalls: true, // Should try PowerSubsystem first
 			powerCalls:          true, // Then fallback to Power API
 		},
+	}, {
+		name: "MissingPowerSupplyMetrics - Should fallback to Power API",
+		config: testutil.ServerConfig{
+			Username:   "admin",
+			Password:   "password",
+			PowerWatts: 175.0,
+			EnableAuth: true,
+			ForceError: testutil.ErrorMissingPowerSupplyMetrics, // PowerSupplyMetrics returns 404
+		},
+		expect: expectation{
+			sourceType:          PowerControlSource,
+			logMessage:          "Successfully collected power readings via Power API (deprecated)",
+			powerSubsystemCalls: true, // Should try PowerSubsystem first
+			powerCalls:          true, // Then fallback to Power API
+		},
+	}, {
+		name: "InlinePowerSupplyWatts - Should read watts from the power supply",
+		config: testutil.ServerConfig{
+			Username:               "admin",
+			Password:               "password",
+			PowerWatts:             225.0,
+			EnableAuth:             true,
+			InlinePowerSupplyWatts: true, // No Metrics link, PowerOutputWatts on the power supply, as in the DMTF mockup
+		},
+		expect: expectation{
+			sourceType:          PowerSupplySource,
+			logMessage:          "Successfully read power from power supply",
+			powerSubsystemCalls: true,
+			powerCalls:          false,
+		},
 	}}
 
 	for _, tc := range tt {
@@ -514,4 +544,101 @@ func TestPowerReaderStrategyConsistency(t *testing.T) {
 	// This will fail because we're forcing PowerSubsystem error but strategy is locked
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no chassis with valid power readings found")
+}
+
+func TestPowerReaderFailsChassisWhenPowerSupplyMetricsFail(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+
+	server := testutil.NewServer(testutil.ServerConfig{
+		Username:   "admin",
+		Password:   "password",
+		PowerWatts: 200.0,
+		EnableAuth: true,
+	})
+	defer server.Close()
+
+	powerReader := NewPowerReader(&redfishcfg.BMCDetail{
+		Endpoint: server.URL(),
+		Username: "admin",
+		Password: "password",
+		Insecure: true,
+	}, 30*time.Second, logger)
+	require.NoError(t, powerReader.Init())
+	defer powerReader.Close()
+	require.Equal(t, PowerSubsystemStrategy, powerReader.strategy)
+
+	// PS2 starts failing after Init picked PowerSubsystem. Reporting PS1 alone
+	// would understate the chassis power, so the chassis is dropped.
+	server.SetFailingPowerSupplyMetrics("PS2")
+
+	chassisList, err := powerReader.ReadAll()
+	require.Error(t, err)
+	assert.Empty(t, chassisList)
+}
+
+func TestPowerReaderInitFallsBackWhenPowerSupplyMetricsFail(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+
+	server := testutil.NewServer(testutil.ServerConfig{
+		Username:                  "admin",
+		Password:                  "password",
+		PowerWatts:                200.0,
+		EnableAuth:                true,
+		FailingPowerSupplyMetrics: "PS2",
+	})
+	defer server.Close()
+
+	powerReader := NewPowerReader(&redfishcfg.BMCDetail{
+		Endpoint: server.URL(),
+		Username: "admin",
+		Password: "password",
+		Insecure: true,
+	}, 30*time.Second, logger)
+	require.NoError(t, powerReader.Init())
+	defer powerReader.Close()
+	assert.Equal(t, PowerStrategy, powerReader.strategy)
+
+	chassisList, err := powerReader.ReadAll()
+	require.NoError(t, err)
+	require.Len(t, chassisList, 1)
+	require.Len(t, chassisList[0].Readings, 1)
+	assert.Equal(t, PowerControlSource, chassisList[0].Readings[0].SourceType)
+	assert.Equal(t, Power(200.0)*device.Watt, chassisList[0].Readings[0].Power)
+}
+
+func TestPowerReaderUsesPowerSupplyMetricsEvenWhenZero(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+
+	server := testutil.NewServer(testutil.ServerConfig{
+		Username:              "admin",
+		Password:              "password",
+		PowerWatts:            200.0,
+		EnableAuth:            true,
+		StalePowerSupplyWatts: 300.0,
+	})
+	defer server.Close()
+
+	powerReader := NewPowerReader(&redfishcfg.BMCDetail{
+		Endpoint: server.URL(),
+		Username: "admin",
+		Password: "password",
+		Insecure: true,
+	}, 30*time.Second, logger)
+	require.NoError(t, powerReader.Init())
+	defer powerReader.Close()
+
+	chassisList, err := powerReader.ReadAll()
+	require.NoError(t, err)
+	require.Len(t, chassisList, 1)
+	for _, reading := range chassisList[0].Readings {
+		assert.Equal(t, Power(200.0)*device.Watt, reading.Power, "reading from PowerSupplyMetrics, not the stale PowerOutputWatts")
+	}
+
+	// The supplies go idle. PowerSupplyMetrics reads 0, so they are skipped
+	// instead of reporting the stale 300 W from the power supply resource.
+	server.SetPowerWatts(0)
+
+	chassisList, err = powerReader.ReadAll()
+	require.Error(t, err)
+	assert.Empty(t, chassisList)
 }
