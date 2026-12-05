@@ -12,6 +12,7 @@ Documentation for users deploying and operating Kepler:
 - [Helm Updates Guide](user/helm-updates.md) - Managing Kepler updates and rolling deployments
 - [Configuration Guide](user/configuration.md) - Configuring Kepler for your environment
 - [Metrics Reference](user/metrics.md) - Available Prometheus metrics exported by Kepler
+- [Redfish Troubleshooting](user/redfish-troubleshooting.md) - Diagnosing missing or failed Redfish platform power readings
 
 ### [Developer Documentation](developer/)
 
