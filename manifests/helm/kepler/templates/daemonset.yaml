@@ -66,6 +66,9 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: [ALL]
+          env:
+            - name: NVML_WAIT_TIMEOUT
+              value: {{ .Values.daemonset.nvidia.driverReadyTimeout | quote }}
           command:
             - sh
             - -c
@@ -74,22 +77,55 @@ spec:
               # Glob known lib dirs only; never walk the driver rootfs — it
               # contains the driver container's /proc (slow, unreadable).
               # cp -P keeps driver symlink chains (avoids 200Mi emptyDir blowup).
-              copied=0
-              for d in /run-nvidia/usr/lib64 \
-                       /run-nvidia/usr/lib/x86_64-linux-gnu \
-                       /run-nvidia/usr/lib/aarch64-linux-gnu; do
-                [ -d "$d" ] || continue
-                for f in "$d"/libnvidia-ml.so*; do
-                  [ -e "$f" ] || continue
-                  cp -P "$f" /nvml-libs/
-                  copied=$((copied+1))
+              #
+              # NVML_WAIT_TIMEOUT: seconds to retry when libs are absent at
+              # startup — covers the race where the GPU Operator driver container
+              # has not yet populated /run/nvidia/driver on a freshly created
+              # node. Set to 0 to disable waiting (one-shot behaviour).
+              TIMEOUT=${NVML_WAIT_TIMEOUT:-600}
+              INTERVAL=15
+              _copied=0
+
+              _try_copy() {
+                _copied=0
+                for d in /run-nvidia/usr/lib64 \
+                         /run-nvidia/usr/lib/x86_64-linux-gnu \
+                         /run-nvidia/usr/lib/aarch64-linux-gnu; do
+                  [ -d "$d" ] || continue
+                  for f in "$d"/libnvidia-ml.so*; do
+                    [ -e "$f" ] || continue
+                    cp -P "$f" /nvml-libs/
+                    _copied=$((_copied+1))
+                  done
                 done
-              done
-              if [ "$copied" -gt 0 ]; then
-                echo "Copied $copied NVML library file(s) to /nvml-libs"
-              else
-                echo "No NVML libraries found at /run-nvidia — GPU metrics will be unavailable on this node"
+              }
+
+              # Attempt immediately — covers nodes where the driver is already running.
+              _try_copy
+              if [ "$_copied" -gt 0 ]; then
+                echo "Copied $_copied NVML library file(s) to /nvml-libs"
+                exit 0
               fi
+
+              if [ "$TIMEOUT" -eq 0 ]; then
+                echo "No NVML libraries found at /run-nvidia — GPU metrics will be unavailable on this node"
+                exit 0
+              fi
+
+              # Retry loop: the GPU Operator driver container may still be starting up.
+              echo "NVML libraries not yet at /run-nvidia; waiting up to ${TIMEOUT}s for the GPU Operator driver container..."
+              _deadline=$(( $(date +%s) + TIMEOUT ))
+              while [ "$(date +%s)" -lt "$_deadline" ]; do
+                sleep "$INTERVAL"
+                _try_copy
+                if [ "$_copied" -gt 0 ]; then
+                  echo "Copied $_copied NVML library file(s) to /nvml-libs"
+                  exit 0
+                fi
+                echo "  NVML libraries still absent ($(( _deadline - $(date +%s) ))s remaining)..."
+              done
+
+              echo "Timed out after ${TIMEOUT}s — NVML libraries not found at /run-nvidia. GPU metrics will be unavailable on this node."
           volumeMounts:
             - name: lib-nvidia
               mountPath: /run-nvidia
