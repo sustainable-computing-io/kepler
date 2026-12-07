@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stmcginnis/gofish/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	redfishcfg "github.com/sustainable-computing-io/kepler/config/redfish"
@@ -641,4 +642,50 @@ func TestPowerReaderUsesPowerSupplyMetricsEvenWhenZero(t *testing.T) {
 	chassisList, err = powerReader.ReadAll()
 	require.Error(t, err)
 	assert.Empty(t, chassisList)
+}
+
+func TestInlinePowerSupplyWatts(t *testing.T) {
+	watts := func(v float64) *float64 { return &v }
+
+	tt := []struct {
+		name    string
+		raw     string
+		want    powerSupplyReadings
+		wantErr bool
+	}{
+		{name: "Empty resource", raw: ""},
+		{name: "No watts fields", raw: `{"Id": "PS1"}`},
+		{
+			name: "Output and input watts",
+			raw:  `{"Id": "PS1", "PowerOutputWatts": 120, "PowerInputWatts": 135}`,
+			want: powerSupplyReadings{output: watts(120), input: watts(135)},
+		},
+		{name: "Invalid JSON", raw: `{"PowerOutputWatts":`, wantErr: true},
+		{name: "Non-numeric watts", raw: `{"PowerOutputWatts": "120"}`, wantErr: true},
+	}
+
+	for _, tc := range tt {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := inlinePowerSupplyWatts([]byte(tc.raw))
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestPowerSupplyWattsFailsOnInvalidPowerSupply(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	powerReader := NewPowerReader(&redfishcfg.BMCDetail{}, 30*time.Second, logger)
+
+	// No Metrics link, so the watts come from the power supply JSON.
+	powerSupply := &schemas.PowerSupplyUnit{RawData: []byte(`{"PowerOutputWatts":`)}
+
+	output, input, err := powerReader.powerSupplyWatts(powerSupply)
+	require.Error(t, err)
+	assert.Zero(t, output)
+	assert.Zero(t, input)
 }
