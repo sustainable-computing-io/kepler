@@ -9,7 +9,7 @@
 - **Approvers**:
 - **Editor**:
 - **Created**: 2026-12-04
-- **Last Updated**: 2026-12-04
+- **Last Updated**: 2026-12-07
 
 Tracker: [sustainable-computing-io/kepler#2470](https://github.com/sustainable-computing-io/kepler/issues/2470).
 
@@ -45,7 +45,7 @@ The 0.10 rewrite kept a node-level CPU idle series but stopped giving processes,
 - External metrics ingestion without attribution (#2720).
 - The composition-based power meter ([draft-20260128-composition-based-power-meter.md](draft-20260128-composition-based-power-meter.md), #2721, #2469).
 - Replacing EP-003 GPU idle detection.
-- Context-resident GPU baseline (#2773), except as a related open question.
+- Context-resident GPU baseline (#2773) and post-load GPU floor (#2654), except as related open question 8.
 
 ## Requirements
 
@@ -137,7 +137,7 @@ The following are candidate methods from working-group discussion. They are not 
 
 - Estimate: power when utilization U ≈ 0, often a low percentile (for example 5%). This is the previous Kepler “min at idle” idea and is close in spirit to GPU min-observed-on-true-idle.
 - Confidence: sample saturation × stability, form `((1 - e^{-n / n_0}) · (1 - CV_idle))`, typically 0.60–0.90. Confidence falls as U leaves 0.
-- Trade-off: needs periods of true idle; busy nodes never update; GPU already implements a process-list version of this.
+- Trade-off: needs periods of true idle; busy nodes never update; GPU already implements a process-list version of this. A first min-observed sample can undercount later rest power: on an A10 in #2654 the baseline was 9.8 W before load and the card rested near 16 W after a job.
 
 #### intercept
 
@@ -155,7 +155,7 @@ The following are candidate methods from working-group discussion. They are not 
 ### Alignment with current code
 
 - Node CPU: usage-ratio split is **not** any of the four methods as specified. It tracks how busy the node is, not the zero-process wattage.
-- GPU: closest to **zero_usage** (true idle via empty compute-process list) plus a **constant**-like override (`SetIdlePower` / `--experimental.gpu.idle-power`). Min-observed skips the first sample after processes exit so a cooldown reading is not stored as the baseline.
+- GPU: closest to **zero_usage** (true idle via empty compute-process list) plus a **constant**-like override (`SetIdlePower` / `--experimental.gpu.idle-power`). Min-observed skips the first sample after processes exit so a cooldown reading is not stored as the baseline. On the same A10, power stayed near 60 W for about 2 s after kernels stopped, whether the CUDA context was kept or destroyed (#2654). That matches treating activation and cooldown as dynamic, not as a new idle series.
 - Workloads: CPU path does not receive idle. GPU path also attributes only active to processes; idle stays on the device series.
 
 ## Configuration
@@ -272,8 +272,8 @@ Workload idle metric names are an open question. Do not add `kepler_container_cp
 
 - **Risk**: Redefining idle watts breaks existing PromQL.
   - **Mitigation**: New name or explicit deprecation.
-- **Risk**: Overlap with #2773 (context-resident GPU draw looks like activation).
-  - **Mitigation**: Keep activation inside dynamic; treat #2773 as that definition rather than a third CPU series.
+- **Risk**: Overlap with #2773 (context-resident GPU draw) and #2654 (post-load GPU floor vs first min-observed).
+  - **Mitigation**: Keep activation inside dynamic; treat those as open question 8 rather than a third series in this draft.
 
 ## Alternatives Considered
 
@@ -307,7 +307,7 @@ Workload idle metric names are an open question. Do not add `kepler_container_cp
 5. Exact config keys and Prometheus names (reuse `kepler_node_cpu_idle_watts` or add a new series)?
 6. Intercept model family: linear vs piecewise vs polynomial; window; features beyond CPU util.
 7. How this proposal’s get-idle / get-dynamic relates to the external-metrics interface (#2720) without blocking it.
-8. #2773 context-resident GPU baseline: third series, or part of dynamic/activation as defined here?
+8. GPU floor above first min-observed idle: #2773 (context-resident / P0 while a CUDA context is held) and #2654 (A10 rest ~16 W after load vs 9.8 W min-observed before load). Third series, or part of dynamic/activation as defined here?
 
 ## References
 
@@ -317,4 +317,4 @@ Workload idle metric names are an open question. Do not add `kepler_container_cp
 - IEEE: [document 10254956](https://ieeexplore.ieee.org/document/10254956/)
 - CNCF rewrite post: [Kepler, re-architected](https://www.cncf.io/blog/2026/06/30/kepler-re-architected-improved-power-accuracy-and-a-community-call-to-action/)
 - Sibling: [EP-003 GPU Power Monitoring](EP-003-GPU-Power-Monitoring.md)
-- Neighbor EPs/issues: #2720 external metrics, #2721 / [draft-20260128-composition-based-power-meter.md](draft-20260128-composition-based-power-meter.md), #2773
+- Neighbor EPs/issues: #2720 external metrics, #2721 / [draft-20260128-composition-based-power-meter.md](draft-20260128-composition-based-power-meter.md), #2773, #2654
