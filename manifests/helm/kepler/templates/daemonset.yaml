@@ -69,6 +69,10 @@ spec:
           env:
             - name: NVML_WAIT_TIMEOUT
               value: {{ .Values.daemonset.nvidia.driverReadyTimeout | quote }}
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
           command:
             - sh
             - -c
@@ -85,6 +89,24 @@ spec:
               TIMEOUT=${NVML_WAIT_TIMEOUT:-600}
               INTERVAL=15
               _copied=0
+
+              # Skip entirely on nodes without any nvidia-related labels.
+              # Kepler's ClusterRole already grants 'get' on nodes; wget is
+              # available in busybox. If the API is unreachable we fall through
+              # and attempt the copy anyway (safe default).
+              _sa=/var/run/secrets/kubernetes.io/serviceaccount
+              _token=$(cat "$_sa/token")
+              _node_json=$(wget -qO- \
+                --ca-certificate "$_sa/ca.crt" \
+                --header "Authorization: Bearer $_token" \
+                "https://kubernetes.default.svc/api/v1/nodes/$NODE_NAME" \
+                2>/dev/null) || true
+              if [ -z "$_node_json" ]; then
+                echo "Could not query k8s API for node $NODE_NAME labels — proceeding with NVML copy attempt"
+              elif ! echo "$_node_json" | grep -q '"nvidia'; then
+                echo "No nvidia labels on node $NODE_NAME — skipping NVML library copy"
+                exit 0
+              fi
 
               _try_copy() {
                 _copied=0
