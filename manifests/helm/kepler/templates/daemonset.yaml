@@ -142,6 +142,12 @@ spec:
             - name: lib-nvidia
               mountPath: /run-nvidia
               readOnly: true
+              # HostToContainer (rslave) propagates the GPU Operator driver
+              # container's bind-mount of its rootfs onto /run/nvidia/driver
+              # into this container after the pod has started. Without this,
+              # the default private propagation leaves /run-nvidia permanently
+              # empty when the driver container starts after Kepler is scheduled.
+              mountPropagation: HostToContainer
             - name: nvml-libs
               mountPath: /nvml-libs
       {{- end }}
