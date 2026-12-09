@@ -42,10 +42,6 @@ spec:
           env:
             - name: NVML_WAIT_TIMEOUT
               value: "600"
-            - name: NODE_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: spec.nodeName
           command:
             - sh
             - -c
@@ -63,21 +59,12 @@ spec:
               INTERVAL=15
               _copied=0
 
-              # Skip entirely on nodes without any nvidia-related labels.
-              # Kepler's ClusterRole already grants 'get' on nodes; wget is
-              # available in busybox. If the API is unreachable we fall through
-              # and attempt the copy anyway (safe default).
-              _sa=/var/run/secrets/kubernetes.io/serviceaccount
-              _token=$(cat "$_sa/token")
-              _node_json=$(wget -qO- \
-                --ca-certificate "$_sa/ca.crt" \
-                --header "Authorization: Bearer $_token" \
-                "https://kubernetes.default.svc/api/v1/nodes/$NODE_NAME" \
-                2>/dev/null) || true
-              if [ -z "$_node_json" ]; then
-                echo "Could not query k8s API for node $NODE_NAME labels — proceeding with NVML copy attempt"
-              elif ! echo "$_node_json" | grep -q '"nvidia'; then
-                echo "No nvidia labels on node $NODE_NAME — skipping NVML library copy"
+              # Skip entirely on nodes without an NVIDIA PCI device (vendor 0x10de).
+              # /sys is mounted read-only from the host; PCI devices appear in sysfs
+              # before any driver is loaded or GPU Operator label is set, so this
+              # correctly identifies GPU nodes even on first boot.
+              if ! grep -q '0x10de' /sys/bus/pci/devices/*/vendor 2>/dev/null; then
+                echo "No NVIDIA PCI device found on node — skipping NVML library copy"
                 exit 0
               fi
 
@@ -122,6 +109,9 @@ spec:
 
               echo "Timed out after ${TIMEOUT}s — NVML libraries not found at /run-nvidia. GPU metrics will be unavailable on this node."
           volumeMounts:
+            - name: sysfs
+              mountPath: /sys
+              readOnly: true
             - name: lib-nvidia
               mountPath: /run-nvidia
               readOnly: true
