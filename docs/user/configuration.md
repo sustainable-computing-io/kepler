@@ -519,6 +519,10 @@ experimental:
   - YAML file containing BMC endpoints, credentials, and node mappings
   - See [hack/redfish.yaml](../../hack/redfish.yaml) for example configuration
 
+- **Readings**: Kepler reads each power supply's output watts from the `PowerSupplyMetrics` resource it links to under `PowerSubsystem`, and reports them in `kepler_platform_watts` with `source_type="PowerSupply"`
+  - A power supply without a `Metrics` link, or with a reading of 0 W, is skipped
+  - If no chassis reports power supply watts at startup, Kepler reads each chassis's `PowerConsumedWatts` from the deprecated `Power` API instead, with `source_type="PowerControl"`, until it restarts
+
 - **httpTimeout**: HTTP timeout for BMC requests (default: 5s)
   - Maximum time to wait for BMC HTTP responses
   - Adjust based on your BMC's response time characteristics

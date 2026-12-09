@@ -33,18 +33,13 @@ type ServerConfig struct {
 	// RejectedChassis adds a second chassis "2" whose power reads always
 	// fail with 401, like a chassis the BMC account can't read
 	RejectedChassis bool
-	// InlinePowerSupplyWatts drops the power supplies' Metrics links and sets
-	// PowerOutputWatts and PowerInputWatts on them instead, like the DMTF
-	// public-rackmount mockup
-	InlinePowerSupplyWatts bool
+	// NoPowerSupplyMetricsLinks drops the power supplies' Metrics links, like a
+	// BMC that does not serve PowerSupplyMetrics
+	NoPowerSupplyMetricsLinks bool
 	// FailingPowerSupplyMetrics is the ID of a power supply whose
 	// PowerSupplyMetrics resource returns HTTP 500. Change it with
 	// SetFailingPowerSupplyMetrics.
 	FailingPowerSupplyMetrics string
-	// StalePowerSupplyWatts, when set, adds a PowerOutputWatts of this value to
-	// the power supplies while keeping their Metrics links, like a BMC whose
-	// power supply fields lag behind PowerSupplyMetrics
-	StalePowerSupplyWatts float64
 }
 
 // ErrorType represents different error scenarios
@@ -756,21 +751,9 @@ func (s *Server) handlePowerSupplies(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 
-	if s.config.InlinePowerSupplyWatts {
-		s.mutex.RLock()
-		powerWatts := s.config.PowerWatts
-		s.mutex.RUnlock()
-
+	if s.config.NoPowerSupplyMetricsLinks {
 		for _, member := range response["Members"].([]map[string]any) {
 			delete(member, "Metrics")
-			member["PowerOutputWatts"] = powerWatts      // Each PSU reports the total chassis power for consistency
-			member["PowerInputWatts"] = powerWatts / 0.9 // Account for 90% efficiency
-		}
-	}
-
-	if s.config.StalePowerSupplyWatts != 0 {
-		for _, member := range response["Members"].([]map[string]any) {
-			member["PowerOutputWatts"] = s.config.StalePowerSupplyWatts
 		}
 	}
 
@@ -824,14 +807,8 @@ func (s *Server) handleIndividualPowerSupply(w http.ResponseWriter, r *http.Requ
 		"PartNumber":   fmt.Sprintf("PN%s-750", powerSupplyID),
 	}
 
-	if s.config.InlinePowerSupplyWatts {
-		s.mutex.RLock()
-		powerWatts := s.config.PowerWatts
-		s.mutex.RUnlock()
-
+	if s.config.NoPowerSupplyMetricsLinks {
 		delete(response, "Metrics")
-		response["PowerOutputWatts"] = powerWatts      // Each PSU reports the total chassis power for consistency
-		response["PowerInputWatts"] = powerWatts / 0.9 // Account for 90% efficiency
 	}
 
 	_ = json.NewEncoder(w).Encode(response)

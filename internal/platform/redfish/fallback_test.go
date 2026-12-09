@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stmcginnis/gofish/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	redfishcfg "github.com/sustainable-computing-io/kepler/config/redfish"
@@ -77,19 +76,19 @@ func TestPowerReaderFallbackToPowerAPI(t *testing.T) {
 			powerCalls:          true, // Then fallback to Power API
 		},
 	}, {
-		name: "InlinePowerSupplyWatts - Should read watts from the power supply",
+		name: "NoPowerSupplyMetricsLinks - Should fallback to Power API",
 		config: testutil.ServerConfig{
-			Username:               "admin",
-			Password:               "password",
-			PowerWatts:             225.0,
-			EnableAuth:             true,
-			InlinePowerSupplyWatts: true, // No Metrics link, PowerOutputWatts on the power supply, as in the DMTF mockup
+			Username:                  "admin",
+			Password:                  "password",
+			PowerWatts:                225.0,
+			EnableAuth:                true,
+			NoPowerSupplyMetricsLinks: true, // Power supplies read 0 W without a Metrics link
 		},
 		expect: expectation{
-			sourceType:          PowerSupplySource,
-			logMessage:          "Successfully read power from power supply",
-			powerSubsystemCalls: true,
-			powerCalls:          false,
+			sourceType:          PowerControlSource,
+			logMessage:          "Successfully collected power readings via Power API (deprecated)",
+			powerSubsystemCalls: true, // Should try PowerSubsystem first
+			powerCalls:          true, // Then fallback to Power API
 		},
 	}}
 
@@ -607,15 +606,14 @@ func TestPowerReaderInitFallsBackWhenPowerSupplyMetricsFail(t *testing.T) {
 	assert.Equal(t, Power(200.0)*device.Watt, chassisList[0].Readings[0].Power)
 }
 
-func TestPowerReaderUsesPowerSupplyMetricsEvenWhenZero(t *testing.T) {
+func TestPowerReaderFailsChassisWhenPowerSupplyMetricsReadZero(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 
 	server := testutil.NewServer(testutil.ServerConfig{
-		Username:              "admin",
-		Password:              "password",
-		PowerWatts:            200.0,
-		EnableAuth:            true,
-		StalePowerSupplyWatts: 300.0,
+		Username:   "admin",
+		Password:   "password",
+		PowerWatts: 200.0,
+		EnableAuth: true,
 	})
 	defer server.Close()
 
@@ -632,60 +630,15 @@ func TestPowerReaderUsesPowerSupplyMetricsEvenWhenZero(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, chassisList, 1)
 	for _, reading := range chassisList[0].Readings {
-		assert.Equal(t, Power(200.0)*device.Watt, reading.Power, "reading from PowerSupplyMetrics, not the stale PowerOutputWatts")
+		assert.Equal(t, PowerSupplySource, reading.SourceType)
+		assert.Equal(t, Power(200.0)*device.Watt, reading.Power)
 	}
 
-	// The supplies go idle. PowerSupplyMetrics reads 0, so they are skipped
-	// instead of reporting the stale 300 W from the power supply resource.
+	// The supplies go idle. PowerSupplyMetrics reads 0, so every supply is
+	// skipped and the chassis has no reading.
 	server.SetPowerWatts(0)
 
 	chassisList, err = powerReader.ReadAll()
 	require.Error(t, err)
 	assert.Empty(t, chassisList)
-}
-
-func TestInlinePowerSupplyWatts(t *testing.T) {
-	watts := func(v float64) *float64 { return &v }
-
-	tt := []struct {
-		name    string
-		raw     string
-		want    powerSupplyReadings
-		wantErr bool
-	}{
-		{name: "Empty resource", raw: ""},
-		{name: "No watts fields", raw: `{"Id": "PS1"}`},
-		{
-			name: "Output and input watts",
-			raw:  `{"Id": "PS1", "PowerOutputWatts": 120, "PowerInputWatts": 135}`,
-			want: powerSupplyReadings{output: watts(120), input: watts(135)},
-		},
-		{name: "Invalid JSON", raw: `{"PowerOutputWatts":`, wantErr: true},
-		{name: "Non-numeric watts", raw: `{"PowerOutputWatts": "120"}`, wantErr: true},
-	}
-
-	for _, tc := range tt {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := inlinePowerSupplyWatts([]byte(tc.raw))
-			if tc.wantErr {
-				require.Error(t, err)
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, tc.want, got)
-		})
-	}
-}
-
-func TestPowerSupplyWattsFailsOnInvalidPowerSupply(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
-	powerReader := NewPowerReader(&redfishcfg.BMCDetail{}, 30*time.Second, logger)
-
-	// No Metrics link, so the watts come from the power supply JSON.
-	powerSupply := &schemas.PowerSupplyUnit{RawData: []byte(`{"PowerOutputWatts":`)}
-
-	output, input, err := powerReader.powerSupplyWatts(powerSupply)
-	require.Error(t, err)
-	assert.Zero(t, output)
-	assert.Zero(t, input)
 }
