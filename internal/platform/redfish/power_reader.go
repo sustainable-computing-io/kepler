@@ -5,7 +5,6 @@ package redfish
 
 import (
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -404,48 +403,19 @@ func (pr *PowerReader) readPowerSubsystem(chassis *schemas.Chassis) ([]Reading, 
 	return readings, nil
 }
 
-// powerSupplyWatts returns the output and input watts of a power supply.
-// Redfish puts the readings in the PowerSupplyMetrics resource that the power
-// supply links to, and that reading is used whenever the link exists. Some
-// BMCs, and the DMTF public-rackmount mockup, have no metrics link and set
-// PowerOutputWatts and PowerInputWatts on the power supply itself instead.
+// powerSupplyWatts returns the output and input watts from the
+// PowerSupplyMetrics resource that a power supply links to. A power supply
+// without a metrics link reads 0 W.
 func (pr *PowerReader) powerSupplyWatts(powerSupply *schemas.PowerSupplyUnit) (output, input float64, err error) {
 	metrics, err := powerSupply.Metrics()
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to get metrics: %w", err)
 	}
-	if metrics != nil {
-		return gofish.Deref(metrics.OutputPowerWatts.Reading), gofish.Deref(metrics.InputPowerWatts.Reading), nil
+	if metrics == nil {
+		return 0, 0, nil
 	}
 
-	inline, err := inlinePowerSupplyWatts(powerSupply.RawData)
-	if err != nil {
-		return 0, 0, err
-	}
-
-	return gofish.Deref(inline.output), gofish.Deref(inline.input), nil
-}
-
-type powerSupplyReadings struct {
-	output, input *float64
-}
-
-// inlinePowerSupplyWatts decodes PowerOutputWatts and PowerInputWatts from a
-// PowerSupply resource. Both are nil when the resource does not set them.
-func inlinePowerSupplyWatts(raw []byte) (powerSupplyReadings, error) {
-	if len(raw) == 0 {
-		return powerSupplyReadings{}, nil
-	}
-
-	var ps struct {
-		PowerOutputWatts *float64
-		PowerInputWatts  *float64
-	}
-	if err := json.Unmarshal(raw, &ps); err != nil {
-		return powerSupplyReadings{}, fmt.Errorf("failed to decode power supply: %w", err)
-	}
-
-	return powerSupplyReadings{output: ps.PowerOutputWatts, input: ps.PowerInputWatts}, nil
+	return gofish.Deref(metrics.OutputPowerWatts.Reading), gofish.Deref(metrics.InputPowerWatts.Reading), nil
 }
 
 // readPower attempts to read power data via deprecated Power API (fallback)

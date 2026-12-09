@@ -1,0 +1,17 @@
+{
+  "@odata.context": "/redfish/v1/$metadata#PowerSupplyMetrics.PowerSupplyMetrics",
+  "@odata.type": "#PowerSupplyMetrics.v1_0_0.PowerSupplyMetrics",
+  "@odata.id": "/redfish/v1/Chassis/1U/PowerSubsystem/PowerSupplies/PS2/Metrics",
+  "Id": "Metrics",
+  "Name": "Metrics for Power Supply 2",
+  "Status": {
+    "State": "Enabled",
+    "Health": "OK"
+  },
+  "InputPowerWatts": {
+    "Reading": 25.0
+  },
+  "OutputPowerWatts": {
+    "Reading": 0.0
+  }
+}
