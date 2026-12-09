@@ -73,9 +73,9 @@ These pull requests skip the triage requirement:
 - Small fixes, such as typos or broken links
 
 Fill in every section of the pull request template. Write the description in
-your own words, and give your AI Influence Level (AIL) in the AI Disclosure
-section along with what you checked yourself. You are responsible for every line
-you submit, whatever tools you used.
+your own words, say in the Testing section what you checked yourself, and give
+your AI Influence Level (AIL) in the AI Disclosure section. You are responsible
+for every line you submit, whatever tools you used.
 
 Maintainers may close a pull request that does not link a triaged issue. A close
 is not a judgment of the work: once the issue is triaged, open a new pull request
