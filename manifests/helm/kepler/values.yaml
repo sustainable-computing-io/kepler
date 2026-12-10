@@ -143,10 +143,8 @@ daemonset:
     # container root FS. Override if your GPU Operator uses a non-default path.
     driverPath: /run/nvidia/driver
     # -- Seconds the NVML init container will wait for the GPU Operator driver
-    # container to populate driverPath before giving up. Set to 0 to disable
-    # waiting (matches the old one-shot behaviour). The default of 600 s covers
-    # the typical GPU Operator driver-container startup time on a new node.
-    driverReadyTimeout: 600
+    # container to populate driverPath before giving up.
+    driverReadyTimeout: 1800
     # Init container used to copy NVML libraries into an emptyDir.
     # Override repository/tag for airgapped or private-registry environments.
     nvmlInitImage:
