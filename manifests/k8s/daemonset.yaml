@@ -41,7 +41,7 @@ spec:
               drop: [ALL]
           env:
             - name: NVML_WAIT_TIMEOUT
-              value: "600"
+              value: "1800"
           command:
             - sh
             - -c
@@ -52,17 +52,13 @@ spec:
               # cp -P keeps driver symlink chains (avoids 200Mi emptyDir blowup).
               #
               # NVML_WAIT_TIMEOUT: seconds to retry when libs are absent at
-              # startup — covers the race where the GPU Operator driver container
-              # has not yet populated /run/nvidia/driver on a freshly created
-              # node. Set to 0 to disable waiting (one-shot behaviour).
-              TIMEOUT=${NVML_WAIT_TIMEOUT:-600}
+              # startup — covers the race where the Nvidia GPU Operator driver pod
+              # has not yet populated /run/nvidia/driver on a newly provisioned node
+              TIMEOUT=${NVML_WAIT_TIMEOUT:-1800}
               INTERVAL=15
               _copied=0
 
-              # Skip entirely on nodes without an NVIDIA PCI device (vendor 0x10de).
-              # /sys is mounted read-only from the host; PCI devices appear in sysfs
-              # before any driver is loaded or GPU Operator label is set, so this
-              # correctly identifies GPU nodes even on first boot.
+              # Skip entirely on nodes without NVIDIA PCI devices (vendor 0x10de).
               if ! grep -q '0x10de' /sys/bus/pci/devices/*/vendor 2>/dev/null; then
                 echo "No NVIDIA PCI device found on node — skipping NVML library copy"
                 exit 0
@@ -82,7 +78,7 @@ spec:
                 done
               }
 
-              # Attempt immediately — covers nodes where the driver is already running.
+              # Attempt immediately in case Nvidia GPU driver is already running.
               _try_copy
               if [ "$_copied" -gt 0 ]; then
                 echo "Copied $_copied NVML library file(s) to /nvml-libs"
@@ -94,8 +90,8 @@ spec:
                 exit 0
               fi
 
-              # Retry loop: the GPU Operator driver container may still be starting up.
-              echo "NVML libraries not yet at /run-nvidia; waiting up to ${TIMEOUT}s for the GPU Operator driver container..."
+              # Retry loop for when the Nvidia GPU Operator driver container is still starting up.
+              echo "NVML libraries not yet at /run-nvidia; waiting up to ${TIMEOUT}s for Nvidia GPU Operator startup"
               _deadline=$(( $(date +%s) + TIMEOUT ))
               while [ "$(date +%s)" -lt "$_deadline" ]; do
                 sleep "$INTERVAL"
@@ -115,11 +111,8 @@ spec:
             - name: lib-nvidia
               mountPath: /run-nvidia
               readOnly: true
-              # HostToContainer (rslave) propagates the GPU Operator driver
-              # container's bind-mount of its rootfs onto /run/nvidia/driver
-              # into this container after the pod has started. Without this,
-              # the default private propagation leaves /run-nvidia permanently
-              # empty when the driver container starts after Kepler is scheduled.
+              # HostToContainer ensures that this init container has the same view of /run/nvidia
+              # as the GPU Operator driver container, so it can copy the NVML libraries.
               mountPropagation: HostToContainer
             - name: nvml-libs
               mountPath: /nvml-libs
