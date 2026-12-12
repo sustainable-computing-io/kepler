@@ -32,11 +32,13 @@ You can configure Kepler by passing flags when starting the service. The followi
 | `--exporter.prometheus`                       | Enable Prometheus exporter                                              | `true`                          | `true`, `false`                                                    |
 | `--metrics`                                   | Metrics levels to export (can be specified multiple times)              | `node,process,container,vm,pod` | `node`, `process`, `container`, `vm`, `pod`                        |
 | `--kube.enable`                               | Monitor kubernetes                                                      | `false`                         | `true`, `false`                                                    |
-| `--kube.config`                               | Path to a kubeconfig file                                               | `""`                            | Any valid file path                                                |
+| `--kube.config`                               | Path to a kubeconfig file; out-of-cluster, use the `apiserver` informer | `""`                            | Any valid file path                                                |
 | `--kube.node-name`                            | Name of kubernetes node on which kepler is running                      | `""`                            | Any valid node name                                                |
 | `--kube.pod-name`                             | Name of the pod kepler is running in                                    | `""`                            | Any valid pod name                                                 |
 | `--kube.pod-namespace`                        | Namespace of the pod kepler is running in                               | `""`                            | Any valid namespace                                                |
 | `--kube.container-name`                       | Name of kepler's container in its pod                                   | `kepler`                        | Any valid container name                                           |
+| `--kube.pod-informer-mode`                    | Pod informer mode; `kubelet` works only in-cluster                      | `kubelet`                       | `kubelet`, `apiserver`                                             |
+| `--kube.pod-informer-poll-interval`           | How often the kubelet pod informer polls the kubelet                    | `15s`                           | Any non-negative duration; `0s` uses the default                   |
 | `--experimental.platform.redfish.enabled`     | Enable experimental Redfish BMC power monitoring                        | `false`                         | `true`, `false`                                                    |
 | `--experimental.platform.redfish.node-name`   | Node name for experimental Redfish platform power monitoring            | `""`                            | Any valid node name                                                |
 | `--experimental.platform.redfish.config-file` | Path to experimental Redfish BMC configuration file                     | `""`                            | Any valid file path                                                |
@@ -68,8 +70,8 @@ kepler --exporter.stdout=true --exporter.prometheus=false
 # Print the power table every 10 seconds
 kepler --exporter.stdout=true --exporter.stdout.interval=10s
 
-# Enable Kubernetes monitoring with specific kubeconfig and node name
-kepler --kube.enable=true --kube.config=/path/to/kubeconfig --kube.node-name=my-node
+# Enable Kubernetes monitoring from outside the cluster, with a kubeconfig and node name
+kepler --kube.enable=true --kube.config=/path/to/kubeconfig --kube.node-name=my-node --kube.pod-informer-mode=apiserver
 
 # Enable experimental Redfish BMC power monitoring
 kepler --experimental.platform.redfish.enabled=true \
@@ -174,7 +176,7 @@ kube:           # kubernetes related config
   podNamespace: ""  # Namespace of the pod Kepler runs in
   containerName: kepler  # Name of Kepler's container in its pod
   podInformer:      # Pod informer configuration
-    mode: kubelet          # "kubelet" (default) or "apiserver"
+    mode: kubelet          # "kubelet" (default, in-cluster only) or "apiserver"
     pollInterval: 15s      # Poll interval for kubelet mode (default: 15s)
 
 experimental:   # experimental features (no stability guarantees)
@@ -462,7 +464,7 @@ kube:
   - When enabled, Kepler will monitor Kubernetes resources and expose pod level information
 
 - **config**: Path to a kubeconfig file (optional)
-  - Required when running Kepler outside of a Kubernetes cluster
+  - Required when running Kepler outside of a Kubernetes cluster, together with `podInformer.mode: apiserver`
   - When running inside a cluster, Kepler can use the in-cluster configuration
   - Must be a valid and readable kubeconfig file
 
@@ -478,10 +480,10 @@ kube:
   - Without them Kepler's own processes are counted as regular processes and its container and pod are missing from the `kepler_container_*` and `kepler_pod_*` series
 
 - **podInformer**: Configuration for how Kepler discovers pod metadata
-  - **mode**: Pod informer mode (default: `kubelet`)
-    - `kubelet`: Polls the local kubelet `/pods` endpoint. Reduces API server load. The kubelet host and port are auto-discovered from the Node object at startup.
-    - `apiserver`: Watches the kube-apiserver for pod events via a shared informer cache.
-  - **pollInterval**: How often to poll kubelet for pod data (default: `15s`, kubelet mode only)
+  - **mode**: Pod informer mode (default: `kubelet`; flag: `--kube.pod-informer-mode`)
+    - `kubelet`: Polls the local kubelet `/pods` endpoint. Reduces API server load. The kubelet host and port are auto-discovered from the Node object at startup. It authenticates to the kubelet with the service account token of the pod Kepler runs in, so it works only in-cluster.
+    - `apiserver`: Watches the kube-apiserver for pod events via a shared informer cache. Use it when Kepler runs outside the cluster, with `config` pointing at a kubeconfig.
+  - **pollInterval**: How often to poll kubelet for pod data (default: `15s`, kubelet mode only; flag: `--kube.pod-informer-poll-interval`). Must not be negative, in either mode; `0s` uses the default.
 
 ### 🧪 Experimental Configuration
 

@@ -228,6 +228,8 @@ type PodInformer struct {
 - `--kube.enable`: Enable Kubernetes integration
 - `--kube.config`: Kubeconfig file path
 - `--kube.node-name`: Node name override
+- `--kube.pod-informer-mode`: Pod informer mode, `kubelet` (in-cluster only) or `apiserver`
+- `--kube.pod-informer-poll-interval`: Poll interval for the kubelet pod informer
 
 **YAML Example:**
 
