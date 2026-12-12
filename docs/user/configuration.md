@@ -481,7 +481,7 @@ kube:
 
 - **podInformer**: Configuration for how Kepler discovers pod metadata
   - **mode**: Pod informer mode (default: `kubelet`; flag: `--kube.pod-informer-mode`)
-    - `kubelet`: Polls the local kubelet `/pods` endpoint. Reduces API server load. The kubelet host and port are auto-discovered from the Node object at startup. It authenticates to the kubelet with the service account token of the pod Kepler runs in, so it works only in-cluster.
+    - `kubelet`: Polls the local kubelet `/pods` endpoint. Reduces API server load. The kubelet host and port are auto-discovered from the Node object at startup. It authenticates to the kubelet with the service account token of the pod Kepler runs in, so it works only in-cluster, in a pod that mounts its service account token. Without the token, Kepler fails at startup with an error that gives the fix for both cases.
     - `apiserver`: Watches the kube-apiserver for pod events via a shared informer cache. Use it when Kepler runs outside the cluster, with `config` pointing at a kubeconfig.
   - **pollInterval**: How often to poll kubelet for pod data (default: `15s`, kubelet mode only; flag: `--kube.pod-informer-poll-interval`). Must not be negative, in either mode; `0s` uses the default.
 
