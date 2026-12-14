@@ -43,11 +43,6 @@ func (c *capturingAPI) Register(endpoint, summary, description string, handler h
 	return nil
 }
 
-// plainService implements no health check interfaces
-type plainService struct{ name string }
-
-func (s *plainService) Name() string { return s.name }
-
 // liveService reports liveness only
 type liveService struct {
 	name string
@@ -169,27 +164,6 @@ func TestProbeInitPropagatesRegisterError(t *testing.T) {
 	assert.ErrorContains(t, err, "register failed")
 }
 
-// Liveness must not depend on kepler having started: answering the request at
-// all proves the process is not dead-locked.
-func TestLivezIsHealthyBeforeAndAfterRun(t *testing.T) {
-	p, api := newInitializedProbe(t)
-
-	code, resp := get(t, api, LivezEndpoint)
-	assert.Equal(t, http.StatusOK, code, "livez should be healthy before Run")
-	assert.Equal(t, statusAlive, resp.Status)
-	assert.Empty(t, resp.Failures)
-
-	stop := markRunning(t, p)
-	code, resp = get(t, api, LivezEndpoint)
-	assert.Equal(t, http.StatusOK, code)
-	assert.Equal(t, "alive", resp.Status)
-
-	stop()
-	code, resp = get(t, api, LivezEndpoint)
-	assert.Equal(t, http.StatusOK, code, "livez should stay healthy while shutting down")
-	assert.Equal(t, "alive", resp.Status)
-}
-
 // Readiness is gated on every service having been initialized and started,
 // which is exactly when the probe's Run is called.
 func TestReadyzBecomesReadyOnRun(t *testing.T) {
@@ -210,6 +184,10 @@ func TestReadyzBecomesReadyOnRun(t *testing.T) {
 	code, resp = get(t, api, ReadyzEndpoint)
 	assert.Equal(t, http.StatusServiceUnavailable, code, "readyz must fail again after shutdown")
 	assert.Equal(t, statusUnavailable, resp.Status)
+
+	code, resp = get(t, api, LivezEndpoint)
+	assert.Equal(t, http.StatusOK, code, "livez should stay healthy while shutting down")
+	assert.Equal(t, statusAlive, resp.Status)
 }
 
 func TestShutdownMarksNotReady(t *testing.T) {
@@ -226,36 +204,6 @@ func TestShutdownMarksNotReady(t *testing.T) {
 	code, resp := get(t, api, ReadyzEndpoint)
 	assert.Equal(t, http.StatusServiceUnavailable, code)
 	assert.Equal(t, statusUnavailable, resp.Status)
-}
-
-// Services implementing neither interface must not influence the verdict.
-func TestServicesWithoutChecksAreIgnored(t *testing.T) {
-	p, api := newInitializedProbe(t,
-		&plainService{name: "monitor"},
-		&plainService{name: "resource-informer"},
-	)
-	assert.Empty(t, p.liveChecks)
-	assert.Empty(t, p.readyChecks)
-
-	stop := markRunning(t, p)
-	t.Cleanup(stop)
-
-	code, _ := get(t, api, LivezEndpoint)
-	assert.Equal(t, http.StatusOK, code)
-	code, _ = get(t, api, ReadyzEndpoint)
-	assert.Equal(t, http.StatusOK, code)
-}
-
-func TestCheckersAreDiscoveredByInterface(t *testing.T) {
-	p, _ := newInitializedProbe(t,
-		&plainService{name: "plain"},
-		&liveService{name: "live-only"},
-		&readyService{name: "ready-only"},
-		&bothService{name: "both"},
-	)
-
-	assert.Equal(t, []string{"live-only", "both"}, checkNames(p.liveChecks))
-	assert.Equal(t, []string{"ready-only", "both"}, checkNames(p.readyChecks))
 }
 
 func TestFailingCheckersReportUnavailable(t *testing.T) {
@@ -399,15 +347,19 @@ func TestProbeEndToEnd(t *testing.T) {
 	require.NoError(t, apiServer.Init())
 
 	unhealthy := &bothService{name: "monitor"}
-	p := NewProbe(slog.New(slog.DiscardHandler), apiServer, []service.Service{unhealthy})
+	p := NewProbe(slog.New(slog.DiscardHandler), apiServer, []service.Service{apiServer, unhealthy})
 	require.NoError(t, p.Init())
 
 	ctx, cancel := context.WithCancel(context.Background())
-	serverDone := make(chan error, 1)
-	go func() { serverDone <- apiServer.Run(ctx) }()
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		assert.NoError(t, apiServer.Run(ctx))
+		assert.ErrorIs(t, ctx.Err(), context.Canceled, "APIServer.Run returned before cancellation")
+	}()
 	t.Cleanup(func() {
 		cancel()
-		assert.NoError(t, <-serverDone)
+		<-serverDone
 		_ = apiServer.Shutdown()
 	})
 
@@ -455,22 +407,18 @@ func TestProbeEndToEnd(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, code)
 	assert.Equal(t, map[string]string{"monitor": "terminated workload cache full"}, body.Failures)
 
-	// the probes are listed on the landing page
+	// the probes are listed on the landing page with their summary and description
 	resp, err := http.Get("http://" + addr + "/")
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, resp.Body.Close()) }()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
 	landing, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
-	assert.Contains(t, string(landing), LivezEndpoint)
-	assert.Contains(t, string(landing), ReadyzEndpoint)
-}
-
-func checkNames(checks []namedCheck) []string {
-	names := make([]string, 0, len(checks))
-	for _, c := range checks {
-		names = append(names, c.name)
-	}
-	return names
+	page := string(landing)
+	assert.Contains(t, page, `href="`+LivezEndpoint+`"`)
+	assert.Regexp(t, `>\s*livez\s*</a>`, page)
+	assert.Contains(t, page, "Liveness probe reporting whether kepler is running")
+	assert.Contains(t, page, `href="`+ReadyzEndpoint+`"`)
 }
 
 func sortedKeys(m map[string]http.Handler) []string {

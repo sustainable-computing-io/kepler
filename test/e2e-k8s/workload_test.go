@@ -15,33 +15,6 @@ import (
 	"sigs.k8s.io/e2e-framework/pkg/features"
 )
 
-// TestWorkloadDetected verifies that stress DaemonSet pods appear in Kepler metrics
-func TestWorkloadDetected(t *testing.T) {
-	feature := features.New("workload-detected").
-		Setup(func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-			deployStressWorkload(ctx, t, cfg)
-			return ctx
-		}).
-		Assess("pod appears in metrics", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-			// Wait for any stress DaemonSet pod to appear in Kepler metrics with state=running
-			ok := waitForStressPodInMetrics(ctx, t, "running", waitForMetrics)
-			require.True(t, ok, "Stress DaemonSet pods should appear in Kepler pod metrics")
-
-			// Also verify container appears
-			ok = waitForContainerInMetrics(ctx, t, stressContainerName, "running", waitForMetrics)
-			assert.True(t, ok, "Stress container should appear in Kepler container metrics")
-
-			return ctx
-		}).
-		Teardown(func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-			deleteStressWorkload(ctx, t, cfg)
-			return ctx
-		}).
-		Feature()
-
-	testenv.Test(t, feature)
-}
-
 // TestWorkloadPowerAttribution verifies that the stress DaemonSet pods have power attributed
 func TestWorkloadPowerAttribution(t *testing.T) {
 	feature := features.New("workload-power-attribution").

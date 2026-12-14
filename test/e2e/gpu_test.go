@@ -139,124 +139,38 @@ func waitForGPUMetrics(t *testing.T, scraper *common.MetricsScraper, timeout tim
 	return err == nil
 }
 
-// TestGPUNodeMetricsPresent verifies that GPU node-level metrics exist when
-// GPU metrics are enabled, with the fake GPU meter or a real GPU.
-func TestGPUNodeMetricsPresent(t *testing.T) {
+// TestGPUNodeMetrics checks each GPU's identity and power split on both meters.
+func TestGPUNodeMetrics(t *testing.T) {
 	_, scraper := setupKeplerForGPUTest(t)
-
-	require.True(t, waitForGPUMetrics(t, scraper, 30*time.Second),
-		"Kepler should have GPU metrics when GPU metrics are enabled")
-
-	snapshot, err := scraper.TakeSnapshot()
-	require.NoError(t, err, "Failed to take metrics snapshot")
-
-	gpuMetrics := []string{
-		"kepler_node_gpu_watts",
-		"kepler_node_gpu_idle_watts",
-		"kepler_node_gpu_active_watts",
-	}
-
-	for _, metric := range gpuMetrics {
-		assert.True(t, snapshot.HasMetric(metric),
-			"metric %s should exist when GPU metrics are enabled", metric)
-	}
-
-	// GPU info metric should also be present
-	assert.True(t, snapshot.HasMetric("kepler_node_gpu_info"),
-		"kepler_node_gpu_info should exist when GPU metrics are enabled")
-}
-
-// TestGPUNodeMetricsLabels verifies GPU node metrics have required labels.
-func TestGPUNodeMetricsLabels(t *testing.T) {
-	_, scraper := setupKeplerForGPUTest(t)
-
 	require.True(t, waitForGPUMetrics(t, scraper, 30*time.Second),
 		"Kepler should have GPU metrics when GPU metrics are enabled")
 
 	snapshot, err := scraper.TakeSnapshot()
 	require.NoError(t, err)
 
-	requiredLabels := []string{"gpu", "gpu_uuid", "gpu_name", "vendor"}
-
-	metrics := snapshot.GetAllWithName("kepler_node_gpu_watts")
-	require.NotEmpty(t, metrics)
-
-	for _, m := range metrics {
-		for _, label := range requiredLabels {
-			assert.Contains(t, m.Labels, label,
-				"kepler_node_gpu_watts should have %s label", label)
+	totals := snapshot.GetAllWithName("kepler_node_gpu_watts")
+	require.NotEmpty(t, totals)
+	for _, name := range []string{"kepler_node_gpu_info", "kepler_node_gpu_active_watts", "kepler_node_gpu_idle_watts"} {
+		assert.Len(t, snapshot.GetAllWithName(name), len(totals), "expected one %s series per GPU", name)
+	}
+	for _, m := range totals {
+		for _, label := range []string{"gpu", "gpu_uuid", "gpu_name", "vendor"} {
+			require.Contains(t, m.Labels, label)
 		}
+
+		gpu := m.Labels["gpu"]
+		assert.True(t, snapshot.HasMetricWithLabels("kepler_node_gpu_info", m.Labels), "GPU %s missing info", gpu)
+		active, found := snapshot.GetValue("kepler_node_gpu_active_watts", m.Labels)
+		require.True(t, found, "GPU %s missing active watts", gpu)
+		idle, found := snapshot.GetValue("kepler_node_gpu_idle_watts", m.Labels)
+		require.True(t, found, "GPU %s missing idle watts", gpu)
+
+		assert.GreaterOrEqual(t, m.Value, 0.0, "GPU %s total watts", gpu)
+		assert.GreaterOrEqual(t, active, 0.0, "GPU %s active watts", gpu)
+		assert.GreaterOrEqual(t, idle, 0.0, "GPU %s idle watts", gpu)
+		assertWithinTolerance(t, m.Value, active+idle, powerTolerance, absolutePowerTolerance,
+			"GPU %s: total should equal active + idle", gpu)
 	}
-}
-
-// TestGPUNodeMetricsNonNegative verifies all GPU power metric values are >= 0.
-func TestGPUNodeMetricsNonNegative(t *testing.T) {
-	_, scraper := setupKeplerForGPUTest(t)
-
-	require.True(t, waitForGPUMetrics(t, scraper, 30*time.Second),
-		"Kepler should have GPU metrics when GPU metrics are enabled")
-
-	snapshot, err := scraper.TakeSnapshot()
-	require.NoError(t, err)
-
-	gpuMetrics := []string{
-		"kepler_node_gpu_watts",
-		"kepler_node_gpu_idle_watts",
-		"kepler_node_gpu_active_watts",
-	}
-
-	for _, metricName := range gpuMetrics {
-		metrics := snapshot.GetAllWithName(metricName)
-		for _, m := range metrics {
-			assert.GreaterOrEqual(t, m.Value, float64(0),
-				"%s should be >= 0 (gpu=%s)", metricName, m.Labels["gpu"])
-		}
-	}
-}
-
-// TestGPUNodePowerConservation verifies: Total GPU Watts = Active + Idle.
-func TestGPUNodePowerConservation(t *testing.T) {
-	_, scraper := setupKeplerForGPUTest(t)
-
-	require.True(t, waitForGPUMetrics(t, scraper, 30*time.Second),
-		"Kepler should have GPU metrics when GPU metrics are enabled")
-
-	snapshot, err := scraper.TakeSnapshot()
-	require.NoError(t, err)
-
-	totalMetrics := snapshot.GetAllWithName("kepler_node_gpu_watts")
-	require.NotEmpty(t, totalMetrics)
-
-	activeMetrics := snapshot.GetAllWithName("kepler_node_gpu_active_watts")
-	idleMetrics := snapshot.GetAllWithName("kepler_node_gpu_idle_watts")
-
-	// Build maps by gpu label for matching
-	activeByGPU := make(map[string]float64)
-	for _, m := range activeMetrics {
-		activeByGPU[m.Labels["gpu"]] = m.Value
-	}
-	idleByGPU := make(map[string]float64)
-	for _, m := range idleMetrics {
-		idleByGPU[m.Labels["gpu"]] = m.Value
-	}
-
-	verified := 0
-	for _, m := range totalMetrics {
-		gpuLabel := m.Labels["gpu"]
-		active := activeByGPU[gpuLabel]
-		idle := idleByGPU[gpuLabel]
-		computed := active + idle
-
-		t.Logf("GPU %s: total=%.4f W, active=%.4f W, idle=%.4f W, computed=%.4f W",
-			gpuLabel, m.Value, active, idle, computed)
-
-		assertWithinTolerance(t, m.Value, computed, powerTolerance, absolutePowerTolerance,
-			"GPU %s: total (%.4f) should equal active + idle (%.4f)", gpuLabel, m.Value, computed)
-
-		verified++
-	}
-
-	assert.Greater(t, verified, 0, "Should verify at least one GPU power conservation")
 }
 
 // TestGPURealHardware verifies that Kepler reads a real GPU: an NVIDIA
@@ -427,7 +341,10 @@ func TestGPUFakeWorkloadAttribution(t *testing.T) {
 		WithCPUWorkers(2),
 		WithWorkDir(dir),
 	)
-	pids := waitForFakeGPUWorkerPIDs(t, workload)
+	pids := make([]string, len(workload.PIDs()))
+	for i, pid := range workload.PIDs() {
+		pids[i] = strconv.Itoa(pid)
+	}
 	t.Logf("fake GPU workload running: parent=%d workers=%s",
 		workload.ParentPID(), strings.Join(pids, ","))
 
@@ -467,23 +384,11 @@ func waitForFakeGPUIdle(t *testing.T, scraper *common.MetricsScraper) {
 		}
 		gpu := map[string]string{"gpu": loadGPU}
 		total := s.SumValues("kepler_node_gpu_watts", gpu)
-		active := s.SumValues("kepler_node_gpu_active_watts", gpu)
-		return math.Abs(active) <= absolutePowerTolerance &&
+		active, found := s.GetValue("kepler_node_gpu_active_watts", gpu)
+		return found && math.Abs(active) <= absolutePowerTolerance &&
 			math.Abs(total-fakeGPUIdleWatts) <= math.Max(fakeGPUIdleWatts*powerTolerance, absolutePowerTolerance)
 	})
 	require.NoError(t, err, "Kepler never reported the fake GPU as idle (~0 W active, ~%.0f W total)", fakeGPUIdleWatts)
-}
-
-func waitForFakeGPUWorkerPIDs(t *testing.T, w *Workload) []string {
-	t.Helper()
-
-	waitForStressNGCPUWorkerPIDs(t, w, 2, gpuSettleTimeout)
-
-	pids := make([]string, len(w.PIDs()))
-	for i, pid := range w.PIDs() {
-		pids[i] = strconv.Itoa(pid)
-	}
-	return pids
 }
 
 func waitForFakeGPULoad(t *testing.T, scraper *common.MetricsScraper, pids []string) *common.MetricsSnapshot {
