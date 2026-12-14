@@ -326,7 +326,16 @@ func TestContainerInfoFromProc(t *testing.T) {
 		cmdline:         []string{"/bin/bash"},
 		expectedID:      "ce82d94d69e1fbbc7feeb66930c69e9b96d9f151f594773e5d0e342741d15437",
 		expectedRuntime: DockerRuntime,
+		expectedName:    "ce82d94d69e1",
 		expectError:     false, // Should continue without environment
+	}, {
+		name:            "Process title overwrote environ and cmdline",
+		cgroupsPath:     "/docker-ce82d94d69e1fbbc7feeb66930c69e9b96d9f151f594773e5d0e342741d15437",
+		environ:         []string{"nginx -g daemon off;"},
+		cmdline:         []string{"nginx: worker process"},
+		expectedID:      "ce82d94d69e1fbbc7feeb66930c69e9b96d9f151f594773e5d0e342741d15437",
+		expectedRuntime: DockerRuntime,
+		expectedName:    "ce82d94d69e1",
 	}, {
 		name:            "Error reading cmdline",
 		cgroupsPath:     "/docker-ce82d94d69e1fbbc7feeb66930c69e9b96d9f151f594773e5d0e342741d15437",
