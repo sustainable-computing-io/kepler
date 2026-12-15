@@ -62,8 +62,10 @@ func NewKubeletInformer(opts ...OptFn) *kubeletPodInformer {
 		fn(&opt)
 	}
 
+	// A negative interval would make time.NewTicker panic in Run, so it falls
+	// back to the default like 0 does.
 	interval := opt.pollInterval
-	if interval == 0 {
+	if interval <= 0 {
 		interval = defaultPollInterval
 	}
 
