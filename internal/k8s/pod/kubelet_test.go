@@ -7,10 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/sustainable-computing-io/kepler/config"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -38,13 +41,56 @@ func TestKubeletPodInformer_Init_NoNodeName(t *testing.T) {
 	assert.Contains(t, err.Error(), "nodeName not set")
 }
 
+// TestKubeletPodInformer_Init_NoToken: a missing service account token means it isn't
+// mounted in a pod, or that kepler runs outside a cluster. The error gives the fix for
+// each, rather than only the token path.
 func TestKubeletPodInformer_Init_NoToken(t *testing.T) {
-	informer := NewKubeletInformer(
-		WithNodeName("test-node"),
+	missing := filepath.Join(t.TempDir(), "token")
+	_, readErr := os.ReadFile(missing)
+	require.ErrorIs(t, readErr, fs.ErrNotExist)
+	const (
+		needsToken = "the kubelet pod informer needs the service account token of the pod kepler runs in"
+		inPod      = "in a pod, check that the service account token is mounted (automountServiceAccountToken)"
 	)
+
+	for _, tt := range []struct {
+		name       string
+		kubeConfig string
+		wantFix    string
+	}{
+		{
+			name:       "with a kubeconfig",
+			kubeConfig: "/path/to/kubeconfig",
+			wantFix:    `set kube.podInformer.mode to "apiserver" (--kube.pod-informer-mode=apiserver)`,
+		},
+		{
+			name:    "without a kubeconfig",
+			wantFix: `set kube.podInformer.mode to "apiserver" (--kube.pod-informer-mode=apiserver) and kube.config to a kubeconfig (--kube.config)`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			informer := NewKubeletInformer(WithNodeName("test-node"), WithKubeConfig(tt.kubeConfig))
+			informer.tokenPath = missing
+
+			err := informer.Init()
+			require.Error(t, err)
+			assert.ErrorIs(t, err, fs.ErrNotExist)
+			assert.EqualError(t, err, fmt.Sprintf("%s (%s); %s; outside a cluster, %s", needsToken, readErr, inPod, tt.wantFix))
+		})
+	}
+}
+
+// TestKubeletPodInformer_Init_UnreadableToken: a token that exists but can't be read is
+// an in-cluster problem, so it keeps the plain error without the out-of-cluster advice.
+func TestKubeletPodInformer_Init_UnreadableToken(t *testing.T) {
+	informer := NewKubeletInformer(WithNodeName("test-node"), WithKubeConfig("/path/to/kubeconfig"))
+	informer.tokenPath = t.TempDir() // a directory: reading it fails, but not with ErrNotExist
+
 	err := informer.Init()
-	assert.Error(t, err)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, fs.ErrNotExist)
 	assert.Contains(t, err.Error(), "failed to read SA token")
+	assert.NotContains(t, err.Error(), "kube.podInformer.mode")
 }
 
 func TestKubeletPodInformer_Refresh(t *testing.T) {
@@ -247,11 +293,13 @@ func TestNewKubeletInformer_WithOptions(t *testing.T) {
 	assert.Equal(t, 30*time.Second, informer.pollInterval)
 }
 
+// TestNewKubeletInformer_ZeroValueDefaults: a 0s kube.podInformer.pollInterval polls at
+// the interval DefaultConfig and the flag document.
 func TestNewKubeletInformer_ZeroValueDefaults(t *testing.T) {
 	informer := NewKubeletInformer(
 		WithPollInterval(0),
 	)
-	assert.Equal(t, defaultPollInterval, informer.pollInterval)
+	assert.Equal(t, config.DefaultPodInformerPollInterval, informer.pollInterval)
 }
 
 func TestKubeletPodInformer_DiscoverKubeletEndpoint(t *testing.T) {

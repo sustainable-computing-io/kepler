@@ -75,7 +75,7 @@ kube: # kubernetes related config
   podNamespace: "" # namespace of the pod kepler runs in
   containerName: kepler # name of kepler's container in its pod
   podInformer:
-    mode: kubelet          # "kubelet" (default) or "apiserver"
+    mode: apiserver        # Compose runs kepler outside the cluster, where the kubelet mode has no service account token
     pollInterval: 15s      # Poll interval for kubelet mode (default: 15s)
 
 # WARN DO NOT ENABLE THIS IN PRODUCTION - for development / testing only
