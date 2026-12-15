@@ -8,9 +8,6 @@
 **Created**:  
 **Last Updated**:
 
-Meeting note:   
-[https://notes.cncf.io/N6UQAonNSNioSOBjFZgh_g](https://notes.cncf.io/N6UQAonNSNioSOBjFZgh_g)
-
 ## Summary
 
 This proposal introduces a mechanism for Kepler to consume externally measured or vendor-reported power and energy metrics. External sources include Prometheus-compatible monitoring systems backed by power distribution units (PDUs), BMCs, and other infrastructure sensors, as well as standardized device energy metrics exposed through Kubernetes Dynamic Resource Allocation (DRA) drivers. The enhancement builds on the work in [PR #2390](https://github.com/sustainable-computing-io/kepler/pull/2390) and the motivation described in [issue #2543](https://github.com/sustainable-computing-io/kepler/issues/2543). It aims to reuse Kepler's existing power attribution and Prometheus export pipeline while preserving the distinction between directly measured values and estimated power attributed to workloads. The design should accommodate multiple input backends, retain existing native power meters as fallbacks, and avoid requiring Kepler to implement a separate integration for every hardware vendor.
@@ -158,14 +155,15 @@ The exact file layout SHOULD follow the current Kepler architecture. The followi
 
 ```
 internal/
-├── device/
-│   ├── meter/                    # from PR #2469 (merged)
+├── energy_source/
+│   ├── local/                     # rename from meter (PR #2469, merged)
 │   │   ├── rapl/
 │   │   ├── hwmon/
 │   │   └── gpu/
-│   └── outofband/                # the package this proposal introduces
-│       ├── prometheus/
-│       └── dra/                  # future, once DRA's own contract is defined
+│   └── external/                 # the package this proposal introduces
+│       └── prometheus/
+├── telemetry/                    # the package this proposal introduces
+│   └── normalize/
 ├── resource/                     # unchanged; workload/PID/pod discovery
 ├── monitor/                      # unchanged; single-writer collection + attribution loop
 ├── platform/
@@ -175,12 +173,12 @@ internal/
 └── server/                       # unchanged
 ```
 
-This builds directly on the composition EP's merged `internal/device/meter/` layout rather than introducing a separate restructuring of Kepler's native code. `internal/device/outofband/` is the only new package. It sits next to `internal/device/meter/` rather than above or below it: both produce readings that `internal/monitor/` consumes, `meter.Meter` for native hardware and `outofband.Source` for external backends. Neither package depends on the other.
+This builds on the composition EP's merged meter layout, renamed and regrouped under `energy_source/`: `energy_source/local` is the composition EP's `internal/device/meter/` (PR #2469), and `energy_source/external` is this proposal's own package. `telemetry/normalize` holds source-agnostic concepts such as `Domain`/`Kind` normalization, so the same normalization applies to local and external sources alike. `energy_source/external/` and `telemetry/normalize/` are the only new packages. `energy_source/external/` sits next to `energy_source/local/` rather than above or below it: both produce readings that `internal/monitor/` consumes. Neither package depends on the other.
 
-* `outofband/`: Defines the `Source` interface and `Measurement` type (see API/Interface Changes below). Owns connection lifecycle, polling, and per-backend parsing (acquisition).
-  * `outofband/prometheus/`: The Prometheus adapter from [PR #2390](https://github.com/sustainable-computing-io/kepler/pull/2390), reworked to implement `Source`.
-  * `outofband/dra/`: Reserved for the future DRA adapter from [issue #2543](https://github.com/sustainable-computing-io/kepler/issues/2543). Not implemented until the upstream DRA energy-attribute contract exists.
-* `resource/`, `monitor/`, `platform/redfish/`, `exporter/`, `server/`: Existing packages, unchanged by this proposal. `monitor/` is where normalization and reconciliation between `outofband.Source` readings and `meter.MeterReading` values happens (processing and attribution, Phase 2), and where idle/dynamic attribution for external measurements would plug in alongside the existing attribution logic once [issue #2470](https://github.com/sustainable-computing-io/kepler/issues/2470) lands.
+* `energy_source/external/`: Defines the `ExternalSource` interface and `Measurement` type (see API/Interface Changes below). Owns connection lifecycle, polling, and per-backend parsing (acquisition).
+  * `energy_source/external/prometheus/`: The Prometheus adapter from [PR #2390](https://github.com/sustainable-computing-io/kepler/pull/2390), reworked to implement `ExternalSource`.
+  * A future DRA adapter is an example of what else could live under `energy_source/external/`, once the upstream DRA energy-attribute contract exists ([issue #2543](https://github.com/sustainable-computing-io/kepler/issues/2543)). No `dra/` folder is created by this proposal; it is not implemented until that contract lands.
+* `resource/`, `monitor/`, `platform/redfish/`, `exporter/`, `server/`: Existing packages, unchanged by this proposal. `monitor/` is where normalization and reconciliation between external readings and local meter readings happens (processing and attribution, Phase 2), and where idle/dynamic attribution for external measurements would plug in alongside the existing attribution logic once [issue #2470](https://github.com/sustainable-computing-io/kepler/issues/2470) lands.
 
 The implementation SHOULD avoid creating a second parallel monitoring pipeline if the existing meter interfaces can accommodate the required behavior.
 
@@ -188,15 +186,10 @@ The implementation SHOULD avoid creating a second parallel monitoring pipeline i
 
 The design below is written against the composition EP's architecture, not the native one it replaces.
 
-Introduce a normalized measurement representation that captures the value, unit, source, identity, scope, and timestamp.
+Introduce a normalized measurement representation that captures the value, unit, source, identity, scope, and timestamp. `Domain` is defined under [draft-20260128-composition-based-power-meter.md](draft-20260128-composition-based-power-meter.md)'s attribution package, not in `energy_source/external`, so the same domain concept applies to local and external sources alike; the snippets below reference `Domain` as an imported type rather than redeclaring it. This proposal needs that package to recognize domains the composition EP has no native meter for:
 
 ```go
-// internal/device/outofband (new package)
-
-// Domain is the device type a Measurement belongs to. This is a plain
-// string, not a closed enum, matching meter.Meter.Category() (e.g. "cpu",
-// "gpu", "dram", "platform"). Out-of-band sources can report domains with
-// no native meter yet.
+// attribution.Domain is an open string, matching meter.Meter.Category().
 type Domain = string
 
 const (
@@ -205,8 +198,6 @@ const (
     DomainStorage Domain = "storage"
 )
 ```
-
-`Domain` matches `meter.Meter.Category()`: an open string rather than a closed enum, so domains that are known or unknown ahead of time can both be represented, instead of keeping a separate parallel enum. Registering new domains from a config map is not addressed by the composition EP and remains an open question for this proposal.
 
 ```go
 // Kind says whether a Measurement is an instant power reading or a running
@@ -228,11 +219,15 @@ type Identity struct {
     UUID   string
     Labels map[string]string // labels as reported by the source, e.g. Prometheus series labels
 }
+```
 
-// WorkloadRef is the workload a Measurement belongs to, when the source already
-// reports it per workload, for example a Prometheus query already grouped
-// by pod. If this is nil, the Measurement is device or node level, and still
-// needs to be attributed to a workload.
+`WorkloadRef` lives in `internal/resource`, since workload identity is resource's concern rather than an external source's. `Measurement.Workload` below is typed as `*resource.WorkloadRef`, needing at least:
+
+```go
+// resource.WorkloadRef is the workload a Measurement belongs to, when the
+// source already reports it per workload, for example a Prometheus query
+// already grouped by pod. If nil, the Measurement is device or node level
+// and still needs to be attributed to a workload.
 type WorkloadRef struct {
     VMID          string
     PodName       string
@@ -240,27 +235,31 @@ type WorkloadRef struct {
     ContainerName string
     PID           uint32 // 0 when the source has no PID, e.g. DRA
 }
+```
+
+```go
+// internal/energy_source/external (new package)
 
 // Measurement is one reading from an external source, in a common format.
 type Measurement struct {
-    Origin    string // name of the Source that produced this, from Source.Name()
+    Origin    string // name of the ExternalSource that produced this, from ExternalSource.Name()
     Domain    Domain
     Kind      Kind
     Identity  Identity
-    Workload  *WorkloadRef
+    Workload  *resource.WorkloadRef
     Value     float64
     Timestamp time.Time
     Reset     bool // true if the energy counter restarted since the last reading
 }
 
-// Source is implemented by each external backend, such as Prometheus or
-// DRA. It only reports device or node level power. Per process
+// ExternalSource is implemented by each external backend, such as Prometheus
+// or DRA. It only reports device or node level power. Per process
 // attribution, where needed, is handled separately downstream.
 // Implementations must be safe to call from multiple goroutines: Collect()
 // runs on the source's own polling schedule, not the monitor's collection
 // goroutine, so a Measurement handed to the monitor must be a safe,
 // immutable snapshot at the point it is returned.
-type Source interface {
+type ExternalSource interface {
     service.Service         // Name() returns the source name
     service.Initializer     // Init() connects to the source
     service.Shutdowner      // Shutdown() disconnects from the source
@@ -280,41 +279,41 @@ type Source interface {
 }
 ```
 
-`meter.Meter.Read()` is called from the monitor's single-writer goroutine; native sources don't need their own concurrency. An out-of-band `Source` still does, because polling an HTTP endpoint or a Kubernetes API has latency and failure modes sysfs/NVML reads don't. The boundary is: `Source` owns its own goroutine and produces immutable `Measurement` values; whatever adapts those into a `meter.EnergySource`/`PowerSource` for the monitor's single-writer loop reads the latest value without blocking, the same pattern the monitor already uses when reading a cache that a background poller updates.
+`meter.Meter.Read()` is called from the monitor's single-writer goroutine; native sources don't need their own concurrency. An `ExternalSource` still does, because polling an HTTP endpoint or a Kubernetes API has latency and failure modes sysfs/NVML reads don't. The boundary is: `ExternalSource` owns its own goroutine and produces immutable `Measurement` values; whatever adapts those into a `meter.EnergySource`/`PowerSource` for the monitor's single-writer loop reads the latest value without blocking, the same pattern the monitor already uses when reading a cache that a background poller updates.
 
 `Measurement` does not carry a separate unit field. `Kind` already fixes the unit, `KindPower` is always Watts and `KindEnergy` is always Joules, the same way `device.Power` and `device.Energy` already fix their units today.
 
 Unit conversion (scale, e.g. milliwatts vs. watts) is a separate concern from `Kind`, which only fixes the physical quantity (power vs. energy), not the scale. Where that conversion happens, in the adapter that produces a `Measurement` or as a separate normalization step before a `meter.EnergySource`/`PowerSource` is built, is an open question for this proposal.
 
-`Origin` records which `Source` produced the measurement. This matters once measurements from more than one external backend are compared or merged, for example a Prometheus source and a DRA source both reporting the same node, so the caller can always tell where a given reading came from.
+`Origin` records which `ExternalSource` produced the measurement. This matters once measurements from more than one external backend are compared or merged, for example a Prometheus source and a DRA source both reporting the same node, so the caller can always tell where a given reading came from.
 
 `meter.EnergySource` wraps around at a known `MaxEnergy()` value, because a hardware register has a fixed width, the same contract `EnergyZone` had previously. An external energy counter does not have a known maximum, it can restart from zero at any point, for example after a driver reload. So `Measurement.Reset` is not the same kind of event as a hardware wraparound. When `Reset` is true, the caller must not compute a delta against the previous reading for that `Identity`, and should start accumulating again from this value.
 
-Two parts are deliberately left out of this interface and defined as separate, optional interfaces instead. This follows the existing pattern used by `IdlePowerConfigurable` and `DCGMEndpointConfigurable` in [internal/device/gpu/interface.go](../../../internal/device/gpu/interface.go). Both are owned by other Phase 1 sub-tasks, so their design is not covered here:
+Two capabilities are deliberately left out of `ExternalSource` and shaped as separate, optional interfaces instead, following the existing pattern used by `IdlePowerConfigurable` and `DCGMEndpointConfigurable` in [internal/device/gpu/interface.go](../../../internal/device/gpu/interface.go):
 
 ```go
 // ComponentIdentifiable is for sources that report power for more than one
 // component. Whether one source can cover multiple components, or each
-// component needs its own source, is being decided separately in the
-// composition-based power meter work.
+// component needs its own source, is the composition EP's own concern.
 type ComponentIdentifiable interface {
     Components() []Domain
 }
 
 // AttributionSplit is for sources that can report idle and dynamic power
-// separately. This is being decided separately in the idle power
-// attribution work (issue #2470).
+// separately. This is tracked in the idle power attribution issue (#2470).
 type AttributionSplit interface {
     GetIdlePower(Identity) (device.Power, error)
     GetDynamicPower(Identity) (device.Power, error)
 }
 ```
 
-The composition EP's device composition table has CPU, DRAM, uncore, and platform as separate single-category `Meter`s even though they all read from the same RAPL sysfs tree, one `Meter` per category rather than one meter reporting many categories. Whether an out-of-band source implementing `ComponentIdentifiable` should follow the same one-meter-per-category split, or whether out-of-band sources need their own answer, is Niki/Leonor/Laura's call and is not resolved here.
+Component identification and idle/dynamic attribution are not redefined here. Component identification belongs to [draft-20260128-composition-based-power-meter.md](draft-20260128-composition-based-power-meter.md), and idle/dynamic attribution is tracked in [issue #2470](https://github.com/sustainable-computing-io/kepler/issues/2470). `ExternalSource` composes with whatever those efforts land on, the same way native meters do.
+
+The composition EP's device composition table has CPU, DRAM, uncore, and platform as separate single-category `Meter`s even though they all read from the same RAPL sysfs tree, one `Meter` per category rather than one meter reporting many categories. Whether an `ExternalSource` implementing `ComponentIdentifiable` should follow the same one-meter-per-category split, or whether external sources need their own answer, is Niki/Leonor/Laura's call and is not resolved here.
 
 `meter.ResourceInformer.Utilization()` is `map[uint32]float64`, keyed by PID. DRA/ResourceClaim attribution is pod/container-level, and DRA never gives Kepler a PID. A `WorkloadRef` with `PID == 0` and a pod/container name set cannot be turned into a `ResourceInformer` as that interface is written today. This needs either an extension to `ResourceInformer` (a second method keyed by pod/container ID) or a sibling interface for non-PID attribution, since it affects how any non-process-aware source, not just ours, can attribute power.
 
-This `Source` interface does not change `meter.EnergySource`, `meter.PowerSource`, `meter.ResourceInformer`, or `meter.Meter`. `PowerMonitor` gets one new, optional field, `outOfBandSources []outofband.Source`, the same way it already has `gpuMeters []gpu.GPUPowerMeter` today and will have `meters []meter.Meter` once the composition EP's Phase 6 lands. If no external source is configured, that list is empty, and nothing changes for existing installations. Comparing a `Source` reading against a native meter that covers the same domain and identity, for example DCGM versus NVML for the same GPU, is handled in Phase 2, not by this interface. Native meters do not need to implement `Source`: Phase 2 reads their `meter.MeterReading` values directly and compares them against `Measurement`s at reconciliation time, instead of forcing a native `Meter` to also produce `Measurement`s.
+This `ExternalSource` interface does not change `meter.EnergySource`, `meter.PowerSource`, `meter.ResourceInformer`, or `meter.Meter`. `PowerMonitor` gets one new, optional field, `externalSources []external.ExternalSource`, the same way it already has `gpuMeters []gpu.GPUPowerMeter` today and will have `meters []meter.Meter` once the composition EP's Phase 6 lands. If no external source is configured, that list is empty, and nothing changes for existing installations. Comparing an `ExternalSource` reading against a native meter that covers the same domain and identity, for example DCGM versus NVML for the same GPU, is handled in Phase 2, not by this interface. Native meters do not need to implement `ExternalSource`: Phase 2 reads their `meter.MeterReading` values directly and compares them against `Measurement`s at reconciliation time, instead of forcing a native `Meter` to also produce `Measurement`s.
 
 This interface is illustrative. The final interface MUST be aligned with the composition EP's power meter lifecycle, zone model, concurrency rules, and energy accumulation logic rather than the retired `CPUPowerMeter`/`GPUPowerMeter`/`EnergyZone` ones.
 
