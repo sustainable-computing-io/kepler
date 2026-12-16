@@ -364,8 +364,14 @@ func (pr *PowerReader) readPowerSubsystem(chassis *schemas.Chassis) ([]Reading, 
 	// Collect all power supply readings for this chassis
 	var readings []Reading
 	for j, powerSupply := range powerSupplies {
-		// Skip power supplies with zero power output
-		if gofish.Deref(powerSupply.PowerOutputWatts) == 0 {
+		outputWatts, inputWatts, err := pr.powerSupplyWatts(powerSupply)
+		if err != nil {
+			// Fail the chassis rather than report part of its power. %w keeps a
+			// 401 visible to isUnauthorized so ReadAll logs in again.
+			return nil, fmt.Errorf("failed to read power supply %s: %w", powerSupply.ID, err)
+		}
+
+		if outputWatts == 0 {
 			pr.logger.Debug("Power output reading is zero for power supply",
 				"chassis_id", chassis.ID, "power_supply_index", j, "member_id", powerSupply.ID)
 			continue
@@ -375,7 +381,7 @@ func (pr *PowerReader) readPowerSubsystem(chassis *schemas.Chassis) ([]Reading, 
 			SourceID:   powerSupply.ID,
 			SourceName: powerSupply.Name,
 			SourceType: PowerSupplySource,
-			Power:      Power(gofish.Deref(powerSupply.PowerOutputWatts)) * device.Watt,
+			Power:      Power(outputWatts) * device.Watt,
 		}
 
 		readings = append(readings, reading)
@@ -386,9 +392,8 @@ func (pr *PowerReader) readPowerSubsystem(chassis *schemas.Chassis) ([]Reading, 
 			"power_supply_index", j,
 			"member_id", powerSupply.ID,
 			"name", powerSupply.Name,
-			"power_output_watts", powerSupply.PowerOutputWatts,
-			"power_input_watts", powerSupply.PowerInputWatts,
-			"efficiency_percent", powerSupply.EfficiencyPercent)
+			"power_output_watts", outputWatts,
+			"power_input_watts", inputWatts)
 	}
 
 	if len(readings) == 0 {
@@ -396,6 +401,21 @@ func (pr *PowerReader) readPowerSubsystem(chassis *schemas.Chassis) ([]Reading, 
 	}
 
 	return readings, nil
+}
+
+// powerSupplyWatts returns the output and input watts from the
+// PowerSupplyMetrics resource that a power supply links to. A power supply
+// without a metrics link reads 0 W.
+func (pr *PowerReader) powerSupplyWatts(powerSupply *schemas.PowerSupplyUnit) (output, input float64, err error) {
+	metrics, err := powerSupply.Metrics()
+	if err != nil {
+		return 0, 0, fmt.Errorf("failed to get metrics: %w", err)
+	}
+	if metrics == nil {
+		return 0, 0, nil
+	}
+
+	return gofish.Deref(metrics.OutputPowerWatts.Reading), gofish.Deref(metrics.InputPowerWatts.Reading), nil
 }
 
 // readPower attempts to read power data via deprecated Power API (fallback)
