@@ -154,8 +154,8 @@ type (
 	}
 
 	PodInformer struct {
-		Mode         string        `yaml:"mode"`         // "kubelet" (default) or "apiserver"
-		PollInterval time.Duration `yaml:"pollInterval"` // Poll interval for kubelet mode (default: 15s)
+		Mode         string        `yaml:"mode"`         // "kubelet" (default, in-cluster only) or "apiserver"
+		PollInterval time.Duration `yaml:"pollInterval"` // Poll interval for kubelet mode (default: 15s; 0s uses the default, negatives are rejected)
 	}
 
 	Kube struct {
