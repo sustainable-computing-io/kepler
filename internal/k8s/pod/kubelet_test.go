@@ -302,6 +302,15 @@ func TestNewKubeletInformer_ZeroValueDefaults(t *testing.T) {
 	assert.Equal(t, config.DefaultPodInformerPollInterval, informer.pollInterval)
 }
 
+// TestNewKubeletInformer_NegativeIntervalDefaults: a negative interval would make
+// time.NewTicker panic in Run, so it falls back to the default like 0s does.
+func TestNewKubeletInformer_NegativeIntervalDefaults(t *testing.T) {
+	informer := NewKubeletInformer(
+		WithPollInterval(-1 * time.Second),
+	)
+	assert.Equal(t, config.DefaultPodInformerPollInterval, informer.pollInterval)
+}
+
 func TestKubeletPodInformer_DiscoverKubeletEndpoint(t *testing.T) {
 	node := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-node"},
