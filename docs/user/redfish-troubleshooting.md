@@ -2,7 +2,7 @@
 
 ⚠️ **Warning**: Redfish power monitoring is experimental and may change in future versions.
 
-This guide explains how Kepler reads platform power from a BMC over Redfish, what happens to `kepler_platform_watts` when a read fails, and how to find the cause.
+Use this guide when `kepler_platform_watts` is missing or drops out on a node that reads power from its BMC over Redfish.
 
 ## How Kepler Reads Platform Power
 
@@ -17,7 +17,7 @@ Each reading is exported as one `kepler_platform_watts` series. The `chassis_id`
 
 ## What Happens to the Metrics When a Read Fails
 
-Kepler reads the BMC when Prometheus scrapes it and reuses a reading for 500 ms. It never reports an old reading after a failed read, so a failure shows up as missing series, not as a stale value.
+Kepler reads the BMC when Prometheus scrapes it and reuses a reading for 500 ms. A failed read is never replaced with an older reading, so the series is missing for that scrape.
 
 | Situation                                                                                     | Effect on `kepler_platform_watts`                                                                                                                         | Log message                                                                                                                                                 |
 |-----------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -29,7 +29,7 @@ Kepler reads the BMC when Prometheus scrapes it and reuses a reading for 500 ms.
 | BMC rejects the session with HTTP 401, for example after a timeout or a BMC reset             | Kepler logs in again and retries the read once. Series continue if the new login works.                                                                   | `BMC session is no longer valid, logging in again` (INFO)                                                                                                   |
 | Login after a 401 fails                                                                       | No series. Kepler waits 30 s before the next login attempt.                                                                                               | `failed to log in to BMC again after session was rejected` in the ERROR above, then `next login attempt in <n>s` until the 30 s pass                        |
 
-A series that disappears and comes back means individual reads fail. Alert on `absent(kepler_platform_watts{node_name="<node>"})` or compare the series count per node over time to catch it.
+If a series disappears and comes back, individual reads are failing. To catch this, alert on `absent(kepler_platform_watts{node_name="<node>"})` or graph the series count per node.
 
 ## Find the Kepler Logs
 
@@ -42,13 +42,13 @@ kubectl -n kepler logs <kepler-pod> | grep -iE 'redfish|bmc|chassis|power (suppl
 
 With Docker Compose, run `docker compose logs <service>`, for example `docker compose logs kepler-dev` in `compose/dev`. For a binary, read its standard error.
 
-Each successful read logs `Successfully collected power readings` (INFO) with `strategy`, `chassis_count`, and `total_readings`. After a fix, this message confirms that Kepler reads the BMC again.
+Each successful read logs `Successfully collected power readings` (INFO) with `strategy`, `chassis_count`, and `total_readings`. Look for it after a fix to confirm that Kepler reads the BMC again.
 
 The DEBUG messages, including each power supply reading, appear only with `--log.level=debug` or `log.level: debug` in the config file. Set it while you investigate and change it back afterwards.
 
 ## Check the BMC
 
-Run these from the node, or from a host with the same network access to the BMC. Use the endpoint and credentials from the Redfish config file. Kepler uses Redfish sessions, and most BMCs also accept basic auth for a check like this.
+Run these from the node, or from a host with the same network access to the BMC. Use the endpoint and credentials from the Redfish config file. Kepler logs in with a Redfish session. The commands below use basic auth instead. If the BMC has basic auth turned off, create a session with a `POST` to `/redfish/v1/SessionService/Sessions` and send the returned `X-Auth-Token` header.
 
 1. Check that the BMC answers and the credentials work:
 
@@ -78,4 +78,4 @@ Run these from the node, or from a host with the same network access to the BMC.
    curl -sk -u "$BMC_USER:$BMC_PASSWORD" https://<bmc>/redfish/v1/Chassis/<chassis>/Power | jq '.PowerControl[].PowerConsumedWatts'
    ```
 
-If the BMC returns errors for a power supply that is installed and powered, check the BMC's own event log, update its firmware, or reset the BMC. After fixing the BMC, Kepler picks up the readings on the next scrape. Restart Kepler if it logged `Redfish power monitoring unavailable` at startup, or if the BMC now supports a different API than the strategy Kepler picked.
+If the BMC returns errors for a power supply that is installed and powered, check the BMC's own event log, update its firmware, or reset the BMC. Once the BMC is fixed, Kepler reads it again on the next scrape. Restart Kepler if it logged `Redfish power monitoring unavailable` at startup, or if the BMC now supports a different API than the strategy Kepler picked.
