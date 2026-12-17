@@ -75,7 +75,7 @@ dashboards:
 | config.kube.podInformer.pollInterval | string | `"15s"` | Poll interval for kubelet mode (default: 15s) |
 | config.log.format | string | `"text"` | Log format: text or json |
 | config.log.level | string | `"debug"` | Log level: debug, info, warn or error |
-| config.monitor.interval | string | `"5s"` | How often Kepler refreshes power data |
+| config.monitor.interval | string | `"30s"` | How often Kepler refreshes power data |
 | config.monitor.maxTerminated | int | `100` | Max terminated workloads kept in memory until exported. 0 turns it off. |
 | config.monitor.minTerminatedEnergyThreshold | int | `10` | Minimum energy in joules for a terminated workload to be tracked |
 | config.monitor.staleness | string | `"500ms"` | How long data is reused before it is recomputed |
@@ -133,7 +133,7 @@ dashboards:
 | serviceAccount.name | string | `"kepler"` | Service account name |
 | serviceMonitor.annotations | object | `{}` | Extra annotations |
 | serviceMonitor.enabled | bool | `false` | Create a ServiceMonitor |
-| serviceMonitor.interval | string | `"5s"` | Scrape interval |
+| serviceMonitor.interval | string | `"30s"` | Scrape interval |
 | serviceMonitor.labels | object | `{}` | Extra labels |
 | serviceMonitor.path | string | `"/metrics"` | Metrics path |
 <!-- markdown-table-prettify-ignore-end -->
