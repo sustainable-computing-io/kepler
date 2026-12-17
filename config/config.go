@@ -154,8 +154,8 @@ type (
 	}
 
 	PodInformer struct {
-		Mode         string        `yaml:"mode"`         // "kubelet" (default) or "apiserver"
-		PollInterval time.Duration `yaml:"pollInterval"` // Poll interval for kubelet mode (default: 15s)
+		Mode         string        `yaml:"mode"`         // "kubelet" (default, in-cluster only) or "apiserver"
+		PollInterval time.Duration `yaml:"pollInterval"` // Poll interval for kubelet mode (default: 15s; 0s uses the default, negatives are rejected)
 	}
 
 	Kube struct {
@@ -324,6 +324,9 @@ const (
 	KubePodNamespaceFlag  = "kube.pod-namespace"
 	KubeContainerNameFlag = "kube.container-name"
 
+	KubePodInformerModeFlag         = "kube.pod-informer-mode"
+	KubePodInformerPollIntervalFlag = "kube.pod-informer-poll-interval"
+
 	// Experimental Platform flags
 	ExperimentalPlatformRedfishEnabledFlag  = "experimental.platform.redfish.enabled"
 	ExperimentalPlatformRedfishNodeNameFlag = "experimental.platform.redfish.node-name"
@@ -340,6 +343,15 @@ const (
 	ExperimentalGPUMetricsCacheTTLFlag = "experimental.gpu.metrics-cache-ttl"
 
 	defaultGPUMetricsCacheTTL = 2 * time.Second
+
+	// Pod informer modes, the values kube.podInformer.mode and --kube.pod-informer-mode accept.
+	PodInformerModeKubelet   = "kubelet"
+	PodInformerModeAPIServer = "apiserver"
+
+	// Defaults shared by DefaultConfig and the pod informer flags.
+	defaultPodInformerMode = PodInformerModeKubelet
+	// DefaultPodInformerPollInterval is also what the kubelet informer uses for a 0s interval.
+	DefaultPodInformerPollInterval = 15 * time.Second
 
 // WARN:  dev settings shouldn't be exposed as flags as flags are intended for end users
 )
@@ -390,8 +402,8 @@ func DefaultConfig() *Config {
 		Kube: Kube{
 			Enabled: ptr.To(false),
 			PodInformer: PodInformer{
-				Mode:         "kubelet",
-				PollInterval: 15 * time.Second,
+				Mode:         defaultPodInformerMode,
+				PollInterval: DefaultPodInformerPollInterval,
 			},
 			ContainerName: "kepler",
 		},
@@ -520,11 +532,18 @@ func RegisterFlags(app *kingpin.Application) ConfigUpdaterFn {
 	app.Flag(ExporterPrometheusMetricsFlag, "Metrics levels to export (node,process,container,vm,pod)").SetValue(NewMetricsLevelValue(&metricsLevel))
 
 	kubernetes := app.Flag(KubernetesFlag, "Monitor kubernetes").Default("false").Bool()
-	kubeconfig := app.Flag(KubeConfigFlag, "Path to a kubeconfig. Only required if out-of-cluster.").ExistingFile()
+	kubeconfig := app.Flag(KubeConfigFlag,
+		"Path to a kubeconfig. Only required if out-of-cluster, which also needs --"+KubePodInformerModeFlag+"=apiserver.").ExistingFile()
 	nodeName := app.Flag(KubeNodeNameFlag, "Name of kubernetes node on which kepler is running.").String()
 	podName := app.Flag(KubePodNameFlag, "Name of the pod kepler is running in. Needed with the pod namespace to attribute kepler's own processes when it runs in a private cgroup namespace.").String()
 	podNamespace := app.Flag(KubePodNamespaceFlag, "Namespace of the pod kepler is running in.").String()
 	containerName := app.Flag(KubeContainerNameFlag, "Name of kepler's container in its pod.").String()
+	podInformerMode := app.Flag(KubePodInformerModeFlag,
+		"How kepler gets pod metadata: kubelet polls the local kubelet with the service account token of kepler's pod, "+
+			"so it only works in-cluster; apiserver watches the API server and also works out-of-cluster with --"+KubeConfigFlag+".").
+		Default(defaultPodInformerMode).Enum(PodInformerModeKubelet, PodInformerModeAPIServer)
+	podInformerPollInterval := app.Flag(KubePodInformerPollIntervalFlag,
+		"How often the kubelet pod informer polls the kubelet; 0s uses the default").Default(DefaultPodInformerPollInterval.String()).Duration()
 
 	// experimental platform
 	redfishEnabled := app.Flag(ExperimentalPlatformRedfishEnabledFlag, "Enable experimental Redfish BMC power monitoring").Default("false").Bool()
@@ -616,6 +635,14 @@ func RegisterFlags(app *kingpin.Application) ConfigUpdaterFn {
 
 		if flagsSet[KubeContainerNameFlag] {
 			cfg.Kube.ContainerName = *containerName
+		}
+
+		if flagsSet[KubePodInformerModeFlag] {
+			cfg.Kube.PodInformer.Mode = *podInformerMode
+		}
+
+		if flagsSet[KubePodInformerPollIntervalFlag] {
+			cfg.Kube.PodInformer.PollInterval = *podInformerPollInterval
 		}
 
 		// Apply experimental platform settings
@@ -1047,10 +1074,17 @@ func (c *Config) Validate(skips ...SkipValidation) error {
 
 			// Validate PodInformer mode
 			switch c.Kube.PodInformer.Mode {
-			case "kubelet", "apiserver":
+			case PodInformerModeKubelet, PodInformerModeAPIServer:
 				// valid
 			default:
-				errs = append(errs, fmt.Sprintf("invalid kube.podInformer.mode: %q, must be \"kubelet\" or \"apiserver\"", c.Kube.PodInformer.Mode))
+				errs = append(errs, fmt.Sprintf("invalid kube.podInformer.mode: %q, must be %q or %q",
+					c.Kube.PodInformer.Mode, PodInformerModeKubelet, PodInformerModeAPIServer))
+			}
+			// The kubelet informer polls on a time.Ticker, which panics on a negative
+			// interval. Rejected in every mode, so that switching to kubelet later can't
+			// turn an unused value into a failure; 0 keeps meaning the default.
+			if c.Kube.PodInformer.PollInterval < 0 {
+				errs = append(errs, fmt.Sprintf("invalid kube.podInformer.pollInterval: %s, must not be negative", c.Kube.PodInformer.PollInterval))
 			}
 		}
 	}

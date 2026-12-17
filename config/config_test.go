@@ -912,6 +912,44 @@ kube:
 		assert.Contains(t, err.Error(), "invalid kube.podInformer.mode")
 	})
 
+	// A negative interval would reach time.NewTicker, which panics.
+	t.Run("yaml-config-podInformer-negative-pollInterval-kubelet", func(t *testing.T) {
+		_, err := Load(strings.NewReader(`
+kube:
+  enabled: true
+  nodeName: test-node
+  podInformer:
+    mode: kubelet
+    pollInterval: -5s
+`))
+		assert.ErrorContains(t, err, "invalid kube.podInformer.pollInterval: -5s, must not be negative")
+	})
+
+	// apiserver mode doesn't poll, but rejecting the value there too keeps a switch to
+	// kubelet mode from turning an accepted config into a failing one.
+	t.Run("yaml-config-podInformer-negative-pollInterval-apiserver", func(t *testing.T) {
+		_, err := Load(strings.NewReader(`
+kube:
+  enabled: true
+  nodeName: test-node
+  podInformer:
+    mode: apiserver
+    pollInterval: -5s
+`))
+		assert.ErrorContains(t, err, "invalid kube.podInformer.pollInterval: -5s, must not be negative")
+	})
+
+	t.Run("yaml-config-podInformer-zero-pollInterval-keeps-meaning-the-default", func(t *testing.T) {
+		cfg, err := Load(strings.NewReader(`
+kube:
+  enabled: true
+  nodeName: test-node
+  podInformer:
+    pollInterval: 0s
+`))
+		require.NoError(t, err)
+		assert.Zero(t, cfg.Kube.PodInformer.PollInterval)
+	})
 }
 
 func TestConfigDefault(t *testing.T) {
@@ -2699,6 +2737,83 @@ func TestKubeSelfContainerFlags(t *testing.T) {
 	assert.Equal(t, "kepler-abcde", cfg.Kube.PodName)
 	assert.Equal(t, "kepler-system", cfg.Kube.PodNamespace)
 	assert.Equal(t, "agent", cfg.Kube.ContainerName)
+}
+
+func TestKubePodInformerFlags(t *testing.T) {
+	// parse registers the flags on a fresh app, parses args, and applies them to cfg.
+	parse := func(t *testing.T, cfg *Config, args ...string) error {
+		t.Helper()
+		app := kingpin.New("test", "Test application")
+		updateConfig := RegisterFlags(app)
+		_, err := app.Parse(args)
+		require.NoError(t, err)
+		return updateConfig(cfg)
+	}
+	kubeYAML := func(t *testing.T, podInformer string) *Config {
+		t.Helper()
+		cfg, err := Load(strings.NewReader("kube:\n  enabled: true\n  nodeName: test-node\n  podInformer:\n" + podInformer))
+		require.NoError(t, err)
+		return cfg
+	}
+
+	t.Run("flags set the mode and poll interval", func(t *testing.T) {
+		cfg := DefaultConfig()
+		require.NoError(t, parse(t, cfg, "--kube.pod-informer-mode=apiserver", "--kube.pod-informer-poll-interval=30s"))
+		assert.Equal(t, "apiserver", cfg.Kube.PodInformer.Mode)
+		assert.Equal(t, 30*time.Second, cfg.Kube.PodInformer.PollInterval)
+	})
+
+	t.Run("a flag overrides YAML and leaves the other setting alone", func(t *testing.T) {
+		cfg := kubeYAML(t, "    mode: kubelet\n    pollInterval: 20s\n")
+		require.NoError(t, parse(t, cfg, "--kube.pod-informer-mode=apiserver"))
+		assert.Equal(t, "apiserver", cfg.Kube.PodInformer.Mode)
+		assert.Equal(t, 20*time.Second, cfg.Kube.PodInformer.PollInterval)
+	})
+
+	// The flags have defaults for --help; an unset flag must not reset a YAML value to them.
+	t.Run("unset flags keep the YAML values", func(t *testing.T) {
+		cfg := kubeYAML(t, "    mode: apiserver\n    pollInterval: 20s\n")
+		require.NoError(t, parse(t, cfg))
+		assert.Equal(t, "apiserver", cfg.Kube.PodInformer.Mode)
+		assert.Equal(t, 20*time.Second, cfg.Kube.PodInformer.PollInterval)
+	})
+
+	t.Run("an unknown mode is rejected at parse time", func(t *testing.T) {
+		app := kingpin.New("test", "Test application")
+		RegisterFlags(app)
+		_, err := app.Parse([]string{"--kube.pod-informer-mode=watch"})
+		assert.ErrorContains(t, err, "enum value must be one of kubelet,apiserver")
+	})
+
+	for _, mode := range []string{PodInformerModeKubelet, PodInformerModeAPIServer} {
+		t.Run("a negative poll interval is rejected in "+mode+" mode", func(t *testing.T) {
+			err := parse(t, DefaultConfig(), "--kube.enable", "--kube.node-name=test-node",
+				"--kube.pod-informer-mode="+mode, "--kube.pod-informer-poll-interval=-5s")
+			assert.ErrorContains(t, err, "invalid kube.podInformer.pollInterval: -5s, must not be negative")
+		})
+	}
+
+	// --help shows the flag defaults, and they must be what kepler uses without the flags.
+	t.Run("the flag defaults match DefaultConfig", func(t *testing.T) {
+		app := kingpin.New("test", "Test application")
+		RegisterFlags(app)
+		want := DefaultConfig().Kube.PodInformer
+
+		assert.Equal(t, []string{want.Mode}, app.GetFlag(KubePodInformerModeFlag).Model().Default)
+
+		pollDefault := app.GetFlag(KubePodInformerPollIntervalFlag).Model().Default
+		require.Len(t, pollDefault, 1)
+		got, err := time.ParseDuration(pollDefault[0])
+		require.NoError(t, err)
+		assert.Equal(t, want.PollInterval, got)
+	})
+
+	// --kube.config's help is what users read when they run out-of-cluster.
+	t.Run("the kube.config help names the out-of-cluster mode", func(t *testing.T) {
+		app := kingpin.New("test", "Test application")
+		RegisterFlags(app)
+		assert.Contains(t, app.GetFlag(KubeConfigFlag).Model().Help, "--kube.pod-informer-mode=apiserver")
+	})
 }
 
 func TestRedfishHTTPTimeoutDefault(t *testing.T) {

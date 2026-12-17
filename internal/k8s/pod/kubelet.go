@@ -7,7 +7,9 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -16,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sustainable-computing-io/kepler/config"
 	"golang.org/x/sync/singleflight"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -25,7 +28,7 @@ import (
 
 const (
 	defaultKubeletPort      = 10250
-	defaultPollInterval     = 15 * time.Second
+	defaultPollInterval     = config.DefaultPodInformerPollInterval
 	defaultRequestTimeout   = 10 * time.Second
 	serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 )
@@ -59,8 +62,10 @@ func NewKubeletInformer(opts ...OptFn) *kubeletPodInformer {
 		fn(&opt)
 	}
 
+	// A negative interval would make time.NewTicker panic in Run, so it falls
+	// back to the default like 0 does.
 	interval := opt.pollInterval
-	if interval == 0 {
+	if interval <= 0 {
 		interval = defaultPollInterval
 	}
 
@@ -87,6 +92,9 @@ func (i *kubeletPodInformer) Init() error {
 
 	// Verify token file is readable
 	if _, err := i.readToken(); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return i.noTokenError(err)
+		}
 		return fmt.Errorf("failed to read SA token: %w", err)
 	}
 
@@ -162,6 +170,21 @@ func (i *kubeletPodInformer) discoverKubeletEndpoint() error {
 		"port", i.kubeletPort)
 
 	return nil
+}
+
+// noTokenError explains a missing service account token, which has two causes with
+// different fixes. In a pod, the token isn't mounted, and the API server informer
+// would fail for the same reason, so the fix is the mount. Outside a cluster there is
+// never a token, and the fix is the API server informer with a kubeconfig.
+func (i *kubeletPodInformer) noTokenError(err error) error {
+	outside := fmt.Sprintf("set kube.podInformer.mode to %q (--%s=%s)",
+		config.PodInformerModeAPIServer, config.KubePodInformerModeFlag, config.PodInformerModeAPIServer)
+	if i.kubeConfigPath == "" {
+		outside += fmt.Sprintf(" and kube.config to a kubeconfig (--%s)", config.KubeConfigFlag)
+	}
+	return fmt.Errorf("the kubelet pod informer needs the service account token of the pod kepler runs in (%w); "+
+		"in a pod, check that the service account token is mounted (automountServiceAccountToken); "+
+		"outside a cluster, %s", err, outside)
 }
 
 // readToken reads the service account token from the token file.

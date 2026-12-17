@@ -286,7 +286,7 @@ func createServices(logger *slog.Logger, cfg *config.Config) ([]service.Service,
 }
 
 func createPodInformer(cfg *config.Config, logger *slog.Logger) pod.Informer {
-	if cfg.Kube.PodInformer.Mode == "apiserver" {
+	if cfg.Kube.PodInformer.Mode == config.PodInformerModeAPIServer {
 		logger.Info("using API server pod informer")
 		return pod.NewInformer(
 			pod.WithLogger(logger),

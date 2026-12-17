@@ -218,8 +218,8 @@ type Kube struct {
 }
 
 type PodInformer struct {
-    Mode         string        `yaml:"mode"`         // "kubelet" (default) or "apiserver"
-    PollInterval time.Duration `yaml:"pollInterval"` // Poll interval for kubelet mode (default: 15s)
+    Mode         string        `yaml:"mode"`         // "kubelet" (default, in-cluster only) or "apiserver"
+    PollInterval time.Duration `yaml:"pollInterval"` // Poll interval for kubelet mode (default: 15s; 0s uses the default, negatives are rejected)
 }
 ```
 
@@ -228,6 +228,8 @@ type PodInformer struct {
 - `--kube.enable`: Enable Kubernetes integration
 - `--kube.config`: Kubeconfig file path
 - `--kube.node-name`: Node name override
+- `--kube.pod-informer-mode`: Pod informer mode, `kubelet` (in-cluster only) or `apiserver`
+- `--kube.pod-informer-poll-interval`: Poll interval for the kubelet pod informer
 
 **YAML Example:**
 
@@ -331,8 +333,8 @@ func DefaultConfig() *Config {
         Kube: Kube{
             Enabled: ptr.To(false),
             PodInformer: PodInformer{
-                Mode:         "kubelet",
-                PollInterval: 15 * time.Second,
+                Mode:         defaultPodInformerMode,
+                PollInterval: DefaultPodInformerPollInterval,
             },
         },
         Debug: Debug{
