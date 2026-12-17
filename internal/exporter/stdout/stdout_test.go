@@ -102,33 +102,6 @@ func TestNewExporter(t *testing.T) {
 	}
 }
 
-type dummyWriteCloser struct {
-	io.Writer
-}
-
-func (dwc *dummyWriteCloser) Close() error {
-	return nil
-}
-
-func TestExporter_InitRunShotdown(t *testing.T) {
-	t.Run("starts successfully", func(t *testing.T) {
-		mockMonitor := &MockMonitor{}
-		mockMonitor.On("Snapshot").Return(&monitor.Snapshot{Node: getTestNodeData()}, nil)
-		out := &dummyWriteCloser{&bytes.Buffer{}}
-		exporter := NewExporter(mockMonitor, WithOutput(out), WithInterval(100*time.Millisecond))
-		err := exporter.Init()
-		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-		go func() {
-			_ = exporter.Run(ctx)
-		}()
-		assert.NoError(t, err)
-		time.Sleep(2 * time.Second)
-		cancel()
-		assert.NoError(t, exporter.Shutdown())
-		mockMonitor.AssertExpectations(t)
-	})
-}
-
 // syncBuffer is a thread-safe io.WriteCloser used to read the exporter output
 // while Run is writing to it
 type syncBuffer struct {
@@ -188,6 +161,7 @@ func TestExporter_RunContinuesAfterSnapshotError(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not return after the context was cancelled")
 	}
+	assert.NoError(t, exporter.Shutdown())
 	mockMonitor.AssertExpectations(t)
 }
 
