@@ -24,9 +24,20 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # Jobs on the same runner image share setup-go's default key, which
+          # hashes go.mod alone, so one that builds without -race can save it
+          # first. Hashing the Makefile too, which sets -race for make test,
+          # gives this job a cache of its own.
+          cache-dependency-path: |
+            go.mod
+            Makefile
 
       - name: Run tests and generate coverage
         shell: bash
+        # Without -count=1, go test saves passing results in the cache and
+        # later runs replay them instead of running the tests.
+        env:
+          GOFLAGS: -count=1
         run: make test
 
       - name: Upload coverage report as artifact

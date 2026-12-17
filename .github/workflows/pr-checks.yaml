@@ -27,6 +27,7 @@ jobs:
               - 'go.mod'
               - 'go.sum'
               - 'Makefile'
+              - '.github/workflows/test-and-codecov.yaml'
             gpu-e2e:
               - 'hack/gpu-e2e/**'
               - '.github/workflows/gpu-e2e.yaml'
