@@ -177,6 +177,8 @@ helm install kepler oci://quay.io/sustainable_computing_io/charts/kepler \
   -f redfish-values.yaml
 ```
 
+If `kepler_platform_watts` is missing or drops out, see [Redfish Troubleshooting](redfish-troubleshooting.md).
+
 #### Helm Management Commands
 
 ```bash
