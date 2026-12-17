@@ -170,7 +170,7 @@ config:
     procfs: /host/proc
   monitor:
     # -- How often Kepler refreshes power data
-    interval: 5s
+    interval: 30s
     # -- How long data is reused before it is recomputed
     staleness: 500ms
     # -- Max terminated workloads kept in memory until exported. 0 turns it off.
@@ -275,7 +275,7 @@ serviceMonitor:
   # -- Create a ServiceMonitor
   enabled: false
   # -- Scrape interval
-  interval: 5s
+  interval: 30s
   # -- Metrics path
   path: /metrics
   # -- Extra labels
