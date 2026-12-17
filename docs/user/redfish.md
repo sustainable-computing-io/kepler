@@ -126,19 +126,20 @@ kepler_platform_watts{source="redfish", node_name="worker-01", bmc_id="worker-01
 
 ## Troubleshooting
 
-If Redfish fails, Kepler keeps exporting its other metrics and `kepler_platform_watts` goes missing. Check the logs:
+Most Redfish failures leave `kepler_platform_watts` missing while Kepler exports its other metrics. Check the logs:
 
 ```bash
 kubectl -n kepler logs <kepler-pod> | grep -iE 'redfish|bmc|chassis'
 ```
 
-| Log message                                                                     | Fix                                                                            |
-|---------------------------------------------------------------------------------|--------------------------------------------------------------------------------|
-| `Redfish service unavailable` with `failed to read BMC config file`             | Check the Secret mount and `configFile` path.                                  |
-| `Redfish service unavailable` with `node <name> not found in BMC configuration` | Add the node name from `Using resolved node name` under `nodes`.               |
-| `BMC unreachable after retries, Redfish power monitoring unavailable`           | Check the endpoint, network, credentials, and TLS, then restart Kepler.        |
-| `Failed to read power data from chassis`                                        | A power supply read failed. Kepler skips that chassis until the read succeeds. |
-| `failed to log in to BMC again after session was rejected`                      | Check the credentials and whether the BMC account is locked.                   |
+| Log message                                                                     | Fix                                                                     |
+|---------------------------------------------------------------------------------|-------------------------------------------------------------------------|
+| `unreadable Redfish config file`                                                | Kepler exits. Check the Secret mount and `configFile` path.             |
+| `Redfish service unavailable` with `failed to parse BMC config file`            | Fix the YAML in the BMC configuration file.                             |
+| `Redfish service unavailable` with `node <name> not found in BMC configuration` | Add the node name from `Using resolved node name` under `nodes`.        |
+| `BMC unreachable after retries, Redfish power monitoring unavailable`           | Check the endpoint, network, credentials, and TLS, then restart Kepler. |
+| `Failed to read power data from chassis`                                        | Kepler couldn't read power from a chassis. Check the logged error.      |
+| `failed to log in to BMC again after session was rejected`                      | Check the credentials and whether the BMC account is locked.            |
 
 `x509: certificate signed by unknown authority` means Kepler doesn't trust the BMC certificate. Install a trusted certificate on the BMC, or set `insecure: true`.
 
