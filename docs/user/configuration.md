@@ -74,7 +74,7 @@ kepler --exporter.stdout=true --exporter.stdout.interval=10s
 kepler --kube.enable=true --kube.config=/path/to/kubeconfig --kube.node-name=my-node --kube.pod-informer-mode=apiserver
 
 # Enable experimental Redfish BMC power monitoring
-kepler --experimental.platform.redfish.enabled=true \
+kepler --experimental.platform.redfish.enabled \
        --experimental.platform.redfish.config-file=/path/to/redfish-config.yaml \
        --experimental.platform.redfish.node-name=worker-node-1
 
@@ -529,25 +529,7 @@ experimental:
   - Maximum time to wait for BMC HTTP responses
   - Adjust based on your BMC's response time characteristics
 
-**Example BMC Configuration File:**
-
-```yaml
-nodes:
-  worker-node-1: bmc-1
-  worker-node-2: bmc-2
-
-bmcs:
-  bmc-1:
-    endpoint: https://192.168.1.100
-    username: admin
-    password: secret123
-    insecure: true
-  bmc-2:
-    endpoint: https://192.168.1.101
-    username: admin
-    password: secret456
-    insecure: true
-```
+See [Redfish BMC Power Monitoring](redfish.md) for the BMC configuration file format, deployment, and metrics.
 
 #### hwmon Power Monitoring
 
