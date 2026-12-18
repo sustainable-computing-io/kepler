@@ -178,6 +178,8 @@ helm install kepler oci://quay.io/sustainable_computing_io/charts/kepler \
   -f redfish-values.yaml
 ```
 
+See [Redfish BMC Power Monitoring](redfish.md) for the BMC configuration file format and metrics. If `kepler_platform_watts` is missing or drops out, see [Troubleshooting](redfish.md#troubleshooting).
+
 #### Helm Management Commands
 
 ```bash
