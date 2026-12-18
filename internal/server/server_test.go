@@ -5,12 +5,14 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -101,7 +103,8 @@ func TestAPIServer_Init(t *testing.T) {
 }
 
 func TestAPIServer_Run(t *testing.T) {
-	server := NewAPIServer()
+	addr := fmt.Sprintf("127.0.0.1:%d", findFreePort())
+	server := NewAPIServer(WithListenAddress([]string{addr}))
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 
@@ -175,13 +178,14 @@ func TestAPIServer_InitWithNoListenAddr(t *testing.T) {
 }
 
 func TestAPIServer_InitWithContextCancellation(t *testing.T) {
-	server := NewAPIServer()
+	addr := fmt.Sprintf("127.0.0.1:%d", findFreePort())
+	server := NewAPIServer(WithListenAddress([]string{addr}))
 
 	// NOTE: create a context and cancel it immediately
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	// Init should **NOT** return an error if context is cancelled
+	// Run should **NOT** return an error if context is cancelled
 	err := server.Run(ctx)
 	assert.NoError(t, err)
 }
@@ -294,18 +298,26 @@ func TestAPIServer_RootEndpoint(t *testing.T) {
 	// ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 
 	errCh := make(chan error, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	go func() {
 		errCh <- server.Run(ctx)
 	}()
 
-	time.Sleep(300 * time.Millisecond)
-
-	// 4. Make a request to "/"
-	client := &http.Client{Timeout: 500 * time.Millisecond}
-	resp, err := client.Get(fmt.Sprintf("http://%s/", addr))
-	require.NoError(t, err, "HTTP request to root endpoint failed")
+	// 4. Wait until the server accepts requests, then verify "/"
+	client := &http.Client{
+		Timeout:   500 * time.Millisecond,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	var resp *http.Response
+	require.Eventually(t, func() bool {
+		r, reqErr := client.Get(fmt.Sprintf("http://%s/", addr))
+		if reqErr != nil {
+			return false
+		}
+		resp = r
+		return true
+	}, 2*time.Second, 10*time.Millisecond, "HTTP request to root endpoint failed")
 	defer func() { _ = resp.Body.Close() }()
 
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
@@ -327,11 +339,155 @@ func TestAPIServer_RootEndpoint(t *testing.T) {
 	assert.Contains(t, htmlContent, "</ul>")
 	assert.Contains(t, htmlContent, "</html>")
 
-	// Wait for server to stop after context timeout
+	// Cancel context and verify server stops promptly
+	cancel()
 	select {
 	case err := <-errCh:
 		assert.NoError(t, err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("Server didn't shut down within expected timeframe")
 	}
+}
+
+func waitForServer(t *testing.T, addr string) {
+	t.Helper()
+	client := &http.Client{
+		Timeout:   200 * time.Millisecond,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	require.Eventually(t, func() bool {
+		resp, err := client.Get(fmt.Sprintf("http://%s/", addr))
+		if err != nil {
+			return false
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}, 2*time.Second, 10*time.Millisecond, "server did not become ready on %s", addr)
+}
+
+func TestNewAPIServer_Timeouts(t *testing.T) {
+	s := NewAPIServer()
+	assert.Equal(t, defaultReadHeaderTimeout, s.server.ReadHeaderTimeout)
+	assert.Equal(t, defaultIdleTimeout, s.server.IdleTimeout)
+	assert.Zero(t, s.server.WriteTimeout, "WriteTimeout must remain unset for long pprof profiles")
+	assert.NotNil(t, s.server.ErrorLog)
+}
+
+func TestAPIServer_ReadHeaderTimeout(t *testing.T) {
+	addr := fmt.Sprintf("127.0.0.1:%d", findFreePort())
+	s := NewAPIServer(WithListenAddress([]string{addr}))
+	s.server.ReadHeaderTimeout = 50 * time.Millisecond
+	require.NoError(t, s.Init())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- s.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		assert.NoError(t, <-errCh)
+	})
+
+	waitForServer(t, addr)
+
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+
+	_, err = conn.Write([]byte("GET / HTTP/1.1\r\n"))
+	require.NoError(t, err)
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+	buf := make([]byte, 1)
+	_, err = conn.Read(buf)
+	require.Error(t, err, "server should close connection when headers time out")
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		assert.False(t, netErr.Timeout(), "expected server-initiated close, got client read timeout")
+	}
+}
+
+func TestAPIServer_RunReleasesPortOnContextCancel(t *testing.T) {
+	addr := fmt.Sprintf("127.0.0.1:%d", findFreePort())
+	s := NewAPIServer(WithListenAddress([]string{addr}))
+	require.NoError(t, s.Init())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- s.Run(ctx)
+	}()
+
+	waitForServer(t, addr)
+
+	cancel()
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after context cancellation")
+	}
+
+	ln, err := net.Listen("tcp", addr)
+	require.NoError(t, err, "port %s should be released before Run returns", addr)
+	assert.NoError(t, ln.Close())
+}
+
+func TestAPIServer_RunCleanExitOnExternalShutdown(t *testing.T) {
+	addr := fmt.Sprintf("127.0.0.1:%d", findFreePort())
+	s := NewAPIServer(WithListenAddress([]string{addr}))
+	require.NoError(t, s.Init())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- s.Run(ctx)
+	}()
+
+	waitForServer(t, addr)
+
+	require.NoError(t, s.Shutdown())
+
+	select {
+	case err := <-errCh:
+		assert.NoError(t, err, "Run should treat http.ErrServerClosed as a clean exit")
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not exit after external Shutdown")
+	}
+}
+
+func TestAPIServer_PreCancelledContextDoesNotBind(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	s := NewAPIServer(WithListenAddress([]string{ln.Addr().String()}))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	assert.NoError(t, s.Run(ctx))
+}
+
+func TestAPIServer_ShutdownIdempotent(t *testing.T) {
+	s := NewAPIServer()
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- s.Shutdown()
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		assert.NoError(t, err)
+	}
+	assert.NoError(t, s.Shutdown())
 }
