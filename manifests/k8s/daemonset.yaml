@@ -60,7 +60,7 @@ spec:
               # NVML_WAIT_TIMEOUT_SECONDS: seconds to retry when libs are absent at
               # startup — covers the race where the Nvidia GPU Operator driver pod
               # has not yet populated /run/nvidia/driver on a newly provisioned node
-              # or afer a driver pod restart.
+              # or after a driver pod restart.
               # Falls back to 1800 if the value is unset, empty, or not a non-negative integer.
               case "${NVML_WAIT_TIMEOUT_SECONDS:-}" in
                 ''|*[!0-9]*) TIMEOUT=1800 ;;
