@@ -40,8 +40,11 @@ spec:
             capabilities:
               drop: [ALL]
           env:
+            # GPU monitoring is off by default in configmap.yaml, so don't hold the pod back.
+            # When you enable it on nodes where the GPU Operator installs the driver, raise
+            # this (the Helm chart uses 1800) so the copy waits for the driver.
             - name: NVML_WAIT_TIMEOUT_SECONDS
-              value: "1800"
+              value: "0"
             # The driver root inside the /run-nvidia mount (the parent of the driver path).
             - name: NVML_DRIVER_ROOT
               value: /run-nvidia/driver
