@@ -276,7 +276,7 @@ make cluster-down
 
 #### Manual Kubernetes Deployment
 
-The DaemonSet runs unprivileged with only `SYS_PTRACE`, the same as the Helm chart. To get `container_name` for Docker, Podman and nerdctl containers that do not run as root, set `privileged: true` and `allowPrivilegeEscalation: true` on the `kepler` container in `manifests/k8s/daemonset.yaml`. GPU monitoring needs the same change plus `enabled: true` under `config.experimental.gpu` in `manifests/k8s/configmap.yaml`.
+The DaemonSet runs unprivileged with only `SYS_PTRACE`, the same as the Helm chart. To get `container_name` for Docker, Podman and nerdctl containers that do not run as root, set `privileged: true` and `allowPrivilegeEscalation: true` on the `kepler` container in `manifests/k8s/daemonset.yaml`. GPU monitoring needs the same change plus `enabled: true` under `config.experimental.gpu` in `manifests/k8s/configmap.yaml` and setting `value: "1800"` for NVML_WAIT_TIMEOUT_SECONDS in manifests/k8s/daemonset.yaml when NVIDIA GPU Operator is in use.
 
 ```bash
 # Deploy using kustomize
