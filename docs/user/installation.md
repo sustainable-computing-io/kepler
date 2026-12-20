@@ -115,8 +115,9 @@ helm install kepler oci://quay.io/sustainable_computing_io/charts/kepler \
 What this changes:
 
 - Adds an `nvidia-libs` init container that copies `libnvidia-ml.so*` into a 200Mi `emptyDir` using `cp -P` (preserves the driver symlink chain; `cp -L` can exceed the size limit when leftover driver versions are present).
+- If the node possesses an NVIDIA PCI device but `libnvidia-ml.so*` is not present at the expected path, the init container assumes that NVIDIA GPU Operator is still installing the node's GPU drivers, and retries the copy over a maximum number of seconds set by `daemonset.nvidia.driverReadyTimeoutSeconds`. No metrics (even CPU) are exported by the pod until the libraries are successfully copied or the timeout is hit. If your GPU nodes do not use NVIDIA GPU Operator (uncommon), driverPath is not populated, so set `driverReadyTimeoutSeconds` to 0 to avoid delaying pod startup for no reason.
 - Mounts that `emptyDir` read-only at `/usr/local/nvidia/lib64` and sets `LD_LIBRARY_PATH=/usr/local/nvidia/lib64`.
-- Mounts the host driver directory (default `/run/nvidia/driver`, overridable via `daemonset.nvidia.driverPath`) with `DirectoryOrCreate` so non-GPU nodes still schedule.
+- Mounts the parent of the host driver directory (default `/run/nvidia`, derived from `daemonset.nvidia.driverPath`, default `/run/nvidia/driver`) into the init container with `HostToContainer` propagation and `DirectoryOrCreate` so non-GPU nodes still schedule. The parent is mounted rather than `driverPath` itself because the GPU Operator driver container mounts its rootfs over `driverPath`. A mount of `driverPath` would keep the old rootfs when the driver pod is replaced, while a mount of the parent sees the new one.
 - Runs the Kepler container privileged (and with `allowPrivilegeEscalation: true`), since the GPU device nodes reach the container only that way when the pod does not run under the NVIDIA runtime.
 
 Defaults assume the standard GPU Operator layout. Override via `values.yaml` if needed:
@@ -275,7 +276,7 @@ make cluster-down
 
 #### Manual Kubernetes Deployment
 
-The DaemonSet runs unprivileged with only `SYS_PTRACE`, the same as the Helm chart. To get `container_name` for Docker, Podman and nerdctl containers that do not run as root, set `privileged: true` and `allowPrivilegeEscalation: true` on the `kepler` container in `manifests/k8s/daemonset.yaml`. GPU monitoring needs the same change plus `enabled: true` under `config.experimental.gpu` in `manifests/k8s/configmap.yaml`.
+The DaemonSet runs unprivileged with only `SYS_PTRACE`, the same as the Helm chart. To get `container_name` for Docker, Podman and nerdctl containers that do not run as root, set `privileged: true` and `allowPrivilegeEscalation: true` on the `kepler` container in `manifests/k8s/daemonset.yaml`. GPU monitoring needs the same change plus `enabled: true` under `config.experimental.gpu` in `manifests/k8s/configmap.yaml` and setting `value: "1800"` for NVML_WAIT_TIMEOUT_SECONDS in manifests/k8s/daemonset.yaml when NVIDIA GPU Operator is in use.
 
 ```bash
 # Deploy using kustomize
