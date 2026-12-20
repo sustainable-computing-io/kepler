@@ -91,6 +91,7 @@ dashboards:
 | daemonset.livenessProbe | object | `{"httpGet":{"path":"/probe/livez"},"initialDelaySeconds":10,"periodSeconds":60}` | Liveness probe. httpGet.port defaults to `daemonset.port.name`. |
 | daemonset.nodeSelector | object | `{}` | Node selector |
 | daemonset.nvidia.driverPath | string | `"/run/nvidia/driver"` | Path on the host where the NVIDIA GPU Operator exposes the driver container root FS. Override if your GPU Operator uses a non-default path. |
+| daemonset.nvidia.driverReadyTimeoutSeconds | int | `1800` | Seconds the NVML init container will wait for the GPU Operator driver container to populate driverPath before giving up. |
 | daemonset.nvidia.nvmlInitImage.repository | string | `"busybox"` | NVML init container image |
 | daemonset.nvidia.nvmlInitImage.tag | string | `"1.36.1"` | NVML init container image tag |
 | daemonset.port.name | string | `"http"` | Name of the container port that serves metrics. The Service, the ServiceMonitor and the default probes use it. |
