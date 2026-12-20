@@ -39,6 +39,15 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: [ALL]
+          env:
+            # GPU monitoring is off by default in configmap.yaml, so don't hold the pod back.
+            # When you enable it on nodes where the GPU Operator installs the driver, raise
+            # this (the Helm chart uses 1800) so the copy waits for the driver.
+            - name: NVML_WAIT_TIMEOUT_SECONDS
+              value: "0"
+            # The driver root inside the /run-nvidia mount (the parent of the driver path).
+            - name: NVML_DRIVER_ROOT
+              value: /run-nvidia/driver
           command:
             - sh
             - -c
@@ -47,26 +56,78 @@ spec:
               # Glob known lib dirs only; never walk the driver rootfs — it
               # contains the driver container's /proc (slow, unreadable).
               # cp -P keeps driver symlink chains (avoids 200Mi emptyDir blowup).
-              copied=0
-              for d in /run-nvidia/usr/lib64 \
-                       /run-nvidia/usr/lib/x86_64-linux-gnu \
-                       /run-nvidia/usr/lib/aarch64-linux-gnu; do
-                [ -d "$d" ] || continue
-                for f in "$d"/libnvidia-ml.so*; do
-                  [ -e "$f" ] || continue
-                  cp -P "$f" /nvml-libs/
-                  copied=$((copied+1))
-                done
-              done
-              if [ "$copied" -gt 0 ]; then
-                echo "Copied $copied NVML library file(s) to /nvml-libs"
-              else
-                echo "No NVML libraries found at /run-nvidia — GPU metrics will be unavailable on this node"
+              #
+              # NVML_WAIT_TIMEOUT_SECONDS: seconds to retry when libs are absent at
+              # startup — covers the race where the Nvidia GPU Operator driver pod
+              # has not yet populated /run/nvidia/driver on a newly provisioned node
+              # or after a driver pod restart.
+              # Falls back to 1800 if the value is unset, empty, or not a non-negative integer.
+              case "${NVML_WAIT_TIMEOUT_SECONDS:-}" in
+                ''|*[!0-9]*) TIMEOUT=1800 ;;
+                *)           TIMEOUT=$NVML_WAIT_TIMEOUT_SECONDS ;;
+              esac
+              INTERVAL=15
+              _copied=0
+
+              # Skip entirely on nodes without NVIDIA PCI devices (vendor 0x10de).
+              if ! grep -q '0x10de' /sys/bus/pci/devices/*/vendor 2>/dev/null; then
+                echo "No NVIDIA PCI device found on node — skipping NVML library copy"
+                exit 0
               fi
+
+              _try_copy() {
+                _copied=0
+                for d in "$NVML_DRIVER_ROOT/usr/lib64" \
+                         "$NVML_DRIVER_ROOT/usr/lib/x86_64-linux-gnu" \
+                         "$NVML_DRIVER_ROOT/usr/lib/aarch64-linux-gnu"; do
+                  [ -d "$d" ] || continue
+                  for f in "$d"/libnvidia-ml.so*; do
+                    [ -e "$f" ] || continue
+                    cp -P "$f" /nvml-libs/
+                    _copied=$((_copied+1))
+                  done
+                done
+              }
+
+              # Attempt immediately in case Nvidia GPU driver is already running.
+              _try_copy
+              if [ "$_copied" -gt 0 ]; then
+                echo "Copied $_copied NVML library file(s) to /nvml-libs"
+                exit 0
+              fi
+
+              if [ "$TIMEOUT" -eq 0 ]; then
+                echo "No NVML libraries found at /run-nvidia — GPU metrics will be unavailable on this node"
+                exit 0
+              fi
+
+              # Retry loop for when the Nvidia GPU Operator driver container is still starting up.
+              echo "NVML libraries not yet at /run-nvidia; waiting up to ${TIMEOUT}s for Nvidia GPU Operator startup"
+              _deadline=$(( $(date +%s) + TIMEOUT ))
+              while [ "$(date +%s)" -lt "$_deadline" ]; do
+                # Never sleep past the deadline, so the remaining time stays >= 0.
+                _left=$(( _deadline - $(date +%s) ))
+                if [ "$_left" -gt "$INTERVAL" ]; then _nap=$INTERVAL; else _nap=$_left; fi
+                sleep "$_nap"
+                _try_copy
+                if [ "$_copied" -gt 0 ]; then
+                  echo "Copied $_copied NVML library file(s) to /nvml-libs"
+                  exit 0
+                fi
+                _left=$(( _deadline - $(date +%s) ))
+                [ "$_left" -lt 0 ] && _left=0
+                echo "  NVML libraries still absent (${_left}s remaining)..."
+              done
+
+              echo "Timed out after ${TIMEOUT}s — NVML libraries not found at /run-nvidia. GPU metrics will be unavailable on this node."
           volumeMounts:
+            - name: sysfs
+              mountPath: /sys
+              readOnly: true
             - name: lib-nvidia
               mountPath: /run-nvidia
               readOnly: true
+              mountPropagation: HostToContainer
             - name: nvml-libs
               mountPath: /nvml-libs
       containers:
@@ -168,11 +229,13 @@ spec:
         - name: cfm
           configMap:
             name: kepler
-        # lib-nvidia: host driver path; nvml-libs: init-populated emptyDir.
+        # lib-nvidia: parent of the host driver path
+        # this ensures that newly mounted driver directories are visible to the init container, even if the driver pod restarts.
         - name: lib-nvidia
           hostPath:
-            path: /run/nvidia/driver
+            path: /run/nvidia
             type: DirectoryOrCreate
+        # nvml-libs: init-populated emptyDir.
         - name: nvml-libs
           emptyDir:
             sizeLimit: 200Mi
