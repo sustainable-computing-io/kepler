@@ -93,6 +93,11 @@ func containerInfoFromProc(proc procInfo, selfContainerID string) (c *Container,
 		}
 	}
 
+	// setproctitle() and permission errors hide both sources; use the short ID, Docker's default HOSTNAME
+	if c.Name == "" {
+		c.Name = ctnrID[:min(12, len(ctnrID))]
+	}
+
 	return c, atRoot, nil
 }
 
