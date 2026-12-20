@@ -5,13 +5,21 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/prometheus/exporter-toolkit/web"
 	"github.com/sustainable-computing-io/kepler/internal/service"
+)
+
+const (
+	defaultReadHeaderTimeout = 10 * time.Second
+	defaultIdleTimeout       = 60 * time.Second
+	defaultShutdownTimeout   = 5 * time.Second
 )
 
 // APIService defines the interface for the HTTP server providing API endpoints
@@ -31,6 +39,10 @@ type APIServer struct {
 	mux                 *http.ServeMux
 	endpointDescription string
 	webCfgPath          string
+
+	// shutdown
+	shutdownOnce sync.Once
+	shutdownErr  error
 }
 
 var _ APIService = (*APIServer)(nil)
@@ -80,12 +92,17 @@ func NewAPIServer(applyOpts ...OptionFn) *APIServer {
 		apply(&opts)
 	}
 
+	apiLogger := opts.logger.With("service", "api-server")
 	mux := http.NewServeMux()
 	server := &http.Server{
-		Handler: mux,
+		Handler:           mux,
+		ReadHeaderTimeout: defaultReadHeaderTimeout,
+		IdleTimeout:       defaultIdleTimeout,
+		// Set ErrorLog up front so exporter-toolkit does not mutate it inside the serve goroutine.
+		ErrorLog: slog.NewLogLogger(apiLogger.Handler(), slog.LevelWarn),
 	}
 	apiServer := &APIServer{
-		logger:      opts.logger.With("service", "api-server"),
+		logger:      apiLogger,
 		listenAddrs: opts.listenAddrs,
 		mux:         mux,
 		server:      server,
@@ -134,8 +151,13 @@ func (s *APIServer) Init() error {
 }
 
 func (s *APIServer) Run(ctx context.Context) error {
+	if ctx.Err() != nil {
+		s.logger.Info("context already cancelled, skipping HTTP server start")
+		return nil
+	}
+
 	s.logger.Info("Running HTTP server", "listening-on", s.listenAddrs)
-	errCh := make(chan error)
+	errCh := make(chan error, 1)
 	go func() {
 		webCfg := &web.FlagConfig{
 			WebListenAddresses: &s.listenAddrs,
@@ -147,21 +169,33 @@ func (s *APIServer) Run(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
 		s.logger.Info("shutting down HTTP server on context done")
-		return nil
+		shutdownErr := s.Shutdown()
+		serveErr := <-errCh
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			s.logger.Error("HTTP server returned an error", "error", serveErr)
+			return errors.Join(shutdownErr, serveErr)
+		}
+		return shutdownErr
 
 	case err := <-errCh:
+		if err == nil || errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
 		s.logger.Error("HTTP server returned an error", "error", err)
 		return err
 	}
 }
 
 func (s *APIServer) Shutdown() error {
-	s.logger.Info("shutting down API server on request")
+	s.shutdownOnce.Do(func() {
+		s.logger.Info("shutting down API server on request")
 
-	// NOTE: ensure http server shuts down within 5 seconds
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return s.server.Shutdown(ctx)
+		// NOTE: ensure http server shuts down within 5 seconds
+		ctx, cancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
+		defer cancel()
+		s.shutdownErr = s.server.Shutdown(ctx)
+	})
+	return s.shutdownErr
 }
 
 func (s *APIServer) Register(endpoint, summary, description string, handler http.Handler) error {

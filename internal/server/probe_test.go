@@ -408,23 +408,29 @@ func TestProbeEndToEnd(t *testing.T) {
 	t.Cleanup(func() {
 		cancel()
 		assert.NoError(t, <-serverDone)
-		_ = apiServer.Shutdown()
 	})
+
+	// Dedicated client whose idle connections are closed (via LIFO cleanup)
+	// before apiServer shuts down, preventing speculative StateNew connections
+	// from holding http.Server.Shutdown until its timeout.
+	httpClient := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(httpClient.CloseIdleConnections)
 
 	probeURL := func(endpoint string) string { return "http://" + addr + endpoint }
 
 	// wait for the listener to accept connections
 	require.Eventually(t, func() bool {
-		resp, err := http.Get(probeURL(LivezEndpoint))
+		resp, err := httpClient.Get(probeURL(LivezEndpoint))
 		if err != nil {
 			return false
 		}
+		_, _ = io.Copy(io.Discard, resp.Body)
 		return resp.Body.Close() == nil
 	}, 3*time.Second, 10*time.Millisecond, "server should start serving")
 
 	fetch := func(t *testing.T, endpoint string) (int, probeResponse) {
 		t.Helper()
-		resp, err := http.Get(probeURL(endpoint))
+		resp, err := httpClient.Get(probeURL(endpoint))
 		require.NoError(t, err)
 		defer func() { assert.NoError(t, resp.Body.Close()) }()
 
@@ -456,7 +462,7 @@ func TestProbeEndToEnd(t *testing.T) {
 	assert.Equal(t, map[string]string{"monitor": "terminated workload cache full"}, body.Failures)
 
 	// the probes are listed on the landing page
-	resp, err := http.Get("http://" + addr + "/")
+	resp, err := httpClient.Get("http://" + addr + "/")
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, resp.Body.Close()) }()
 	landing, err := io.ReadAll(resp.Body)
