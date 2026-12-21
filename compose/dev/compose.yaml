@@ -61,7 +61,6 @@ services:
       - type: bind
         source: /proc
         target: /proc
-        read_only: true
       - type: bind
         source: /sys/class/powercap
         target: /sys/class/powercap

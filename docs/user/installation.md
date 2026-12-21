@@ -259,7 +259,7 @@ docker compose down --volumes
 - Prometheus: <http://localhost:29090>
 - Grafana: <http://localhost:23000>
 
-All published ports bind to `127.0.0.1` by default. Grafana disables anonymous access; set `GF_SECURITY_ADMIN_PASSWORD` before starting the stack (otherwise Grafana prompts to set a new password on first login).
+All published ports bind to `127.0.0.1` by default. Grafana disables anonymous access; set `GF_SECURITY_ADMIN_PASSWORD` before starting the stack (otherwise Grafana defaults to `admin`/`admin` and prompts to set a new password on first login).
 
 ### 4. Kubernetes with Kustomize
 
