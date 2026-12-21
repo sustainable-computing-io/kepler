@@ -92,7 +92,7 @@ func TestPowerCollectorSanitizesInvalidUTF8Labels(t *testing.T) {
 			StartTime:        100,
 			Comm:             "run\xff",
 			Exe:              "/bin/\xfe",
-			Type:             resource.ProcessType("type\x80"),
+			Type:             resource.ContainerProcess,
 			CPUTotalTime:     12.5,
 			ContainerID:      "cid\x80",
 			VirtualMachineID: "vmid\xff",
@@ -113,7 +113,7 @@ func TestPowerCollectorSanitizesInvalidUTF8Labels(t *testing.T) {
 		snapshot.Containers["c\xff"] = &monitor.Container{
 			ID:             "c\xff",
 			Name:           "cname\xfe",
-			Runtime:        resource.ContainerRuntime("rt\x80"),
+			Runtime:        resource.DockerRuntime,
 			PodID:          "pid\x80",
 			CPUTotalTime:   30,
 			GPUPower:       4,
@@ -124,7 +124,7 @@ func TestPowerCollectorSanitizesInvalidUTF8Labels(t *testing.T) {
 		snapshot.VirtualMachines["v\xff"] = &monitor.VirtualMachine{
 			ID:         "v\xff",
 			Name:       "vname\xfe",
-			Hypervisor: resource.Hypervisor("hv\x80"),
+			Hypervisor: resource.KVMHypervisor,
 			Zones:      monitor.ZoneUsageMap{badZone: {EnergyTotal: 25 * device.Joule, Power: 3 * device.Watt}},
 		}
 
@@ -165,7 +165,7 @@ func TestPowerCollectorSanitizesInvalidUTF8Labels(t *testing.T) {
 		assertMetricLabelValues(t, registry, "kepler_node_cpu_watts",
 			map[string]string{"node_name": "test-node", "zone": "pkg\uFFFD", "path": "/sys/\uFFFD"}, 10)
 		assertMetricLabelValues(t, registry, "kepler_process_cpu_seconds_total",
-			map[string]string{"pid": "101", "comm": "run\uFFFD", "exe": "/bin/\uFFFD", "type": "type\uFFFD", "container_id": "cid\uFFFD", "vm_id": "vmid\uFFFD"}, 12.5)
+			map[string]string{"pid": "101", "comm": "run\uFFFD", "exe": "/bin/\uFFFD", "type": "container", "container_id": "cid\uFFFD", "vm_id": "vmid\uFFFD"}, 12.5)
 		assertMetricLabelValues(t, registry, "kepler_process_cpu_joules_total",
 			map[string]string{"pid": "101", "comm": "run\uFFFD", "state": "running", "zone": "pkg\uFFFD"}, 15)
 		assertMetricLabelValues(t, registry, "kepler_process_gpu_watts",
@@ -175,9 +175,9 @@ func TestPowerCollectorSanitizesInvalidUTF8Labels(t *testing.T) {
 		assertMetricLabelValues(t, registry, "kepler_process_cpu_joules_total",
 			map[string]string{"pid": "202", "comm": "done\uFFFD", "state": "terminated", "zone": "pkg\uFFFD"}, 8)
 		assertMetricLabelValues(t, registry, "kepler_container_cpu_seconds_total",
-			map[string]string{"container_id": "c\uFFFD", "container_name": "cname\uFFFD", "runtime": "rt\uFFFD", "pod_id": "pid\uFFFD"}, 30)
+			map[string]string{"container_id": "c\uFFFD", "container_name": "cname\uFFFD", "runtime": "docker", "pod_id": "pid\uFFFD"}, 30)
 		assertMetricLabelValues(t, registry, "kepler_vm_cpu_watts",
-			map[string]string{"vm_id": "v\uFFFD", "vm_name": "vname\uFFFD", "hypervisor": "hv\uFFFD"}, 3)
+			map[string]string{"vm_id": "v\uFFFD", "vm_name": "vname\uFFFD", "hypervisor": "kvm"}, 3)
 		assertMetricLabelValues(t, registry, "kepler_pod_gpu_watts",
 			map[string]string{"pod_id": "p\uFFFD", "pod_name": "pname\uFFFD", "pod_namespace": "ns\uFFFD"}, 6)
 		assertMetricLabelValues(t, registry, "kepler_node_gpu_watts",

@@ -372,7 +372,7 @@ func (c *PowerCollector) collectProcessCPUTimeMetrics(ch chan<- prometheus.Metri
 			c.processCPUTimeDescriptor,
 			prometheus.CounterValue,
 			proc.CPUTotalTime,
-			proc.StringID(), sanitizeLabelValue(proc.Comm), sanitizeLabelValue(proc.Exe), sanitizeLabelValue(string(proc.Type)),
+			proc.StringID(), sanitizeLabelValue(proc.Comm), sanitizeLabelValue(proc.Exe), string(proc.Type),
 			sanitizeLabelValue(proc.ContainerID), sanitizeLabelValue(proc.VirtualMachineID),
 		)
 	}
@@ -390,7 +390,6 @@ func (c *PowerCollector) collectProcessMetrics(ch chan<- prometheus.Metric, stat
 		pid := proc.StringID()
 		comm := sanitizeLabelValue(proc.Comm)
 		exe := sanitizeLabelValue(proc.Exe)
-		procType := sanitizeLabelValue(string(proc.Type))
 		containerID := sanitizeLabelValue(proc.ContainerID)
 		vmID := sanitizeLabelValue(proc.VirtualMachineID)
 		for zone, usage := range proc.Zones {
@@ -399,7 +398,7 @@ func (c *PowerCollector) collectProcessMetrics(ch chan<- prometheus.Metric, stat
 				c.processCPUJoulesDescriptor,
 				prometheus.CounterValue,
 				usage.EnergyTotal.Joules(),
-				pid, comm, exe, procType, state,
+				pid, comm, exe, string(proc.Type), state,
 				containerID, vmID,
 				zoneName,
 			)
@@ -408,7 +407,7 @@ func (c *PowerCollector) collectProcessMetrics(ch chan<- prometheus.Metric, stat
 				c.processCPUWattsDescriptor,
 				prometheus.GaugeValue,
 				usage.Power.Watts(),
-				pid, comm, exe, procType, state,
+				pid, comm, exe, string(proc.Type), state,
 				containerID, vmID,
 				zoneName,
 			)
@@ -420,7 +419,7 @@ func (c *PowerCollector) collectProcessMetrics(ch chan<- prometheus.Metric, stat
 				c.processGPUWattsDescriptor,
 				prometheus.GaugeValue,
 				proc.GPUPower,
-				pid, comm, exe, procType, state,
+				pid, comm, exe, string(proc.Type), state,
 				containerID, vmID,
 			)
 		}
@@ -431,7 +430,7 @@ func (c *PowerCollector) collectProcessMetrics(ch chan<- prometheus.Metric, stat
 				c.processGPUJoulesDescriptor,
 				prometheus.CounterValue,
 				proc.GPUEnergyTotal.Joules(),
-				pid, comm, exe, procType, state,
+				pid, comm, exe, string(proc.Type), state,
 				containerID, vmID,
 			)
 		}
@@ -449,13 +448,12 @@ func (c *PowerCollector) collectContainerMetrics(ch chan<- prometheus.Metric, st
 	for id, container := range containers {
 		containerID := sanitizeLabelValue(id)
 		containerName := sanitizeLabelValue(container.Name)
-		runtime := sanitizeLabelValue(string(container.Runtime))
 		podID := sanitizeLabelValue(container.PodID)
 		ch <- prometheus.MustNewConstMetric(
 			c.containerCPUTimeDescriptor,
 			prometheus.CounterValue,
 			container.CPUTotalTime,
-			containerID, containerName, runtime, state,
+			containerID, containerName, string(container.Runtime), state,
 			podID,
 		)
 
@@ -466,7 +464,7 @@ func (c *PowerCollector) collectContainerMetrics(ch chan<- prometheus.Metric, st
 				c.containerCPUJoulesDescriptor,
 				prometheus.CounterValue,
 				usage.EnergyTotal.Joules(),
-				containerID, containerName, runtime, state,
+				containerID, containerName, string(container.Runtime), state,
 				zoneName,
 				podID,
 			)
@@ -475,7 +473,7 @@ func (c *PowerCollector) collectContainerMetrics(ch chan<- prometheus.Metric, st
 				c.containerCPUWattsDescriptor,
 				prometheus.GaugeValue,
 				usage.Power.Watts(),
-				containerID, containerName, runtime, state,
+				containerID, containerName, string(container.Runtime), state,
 				zoneName,
 				podID,
 			)
@@ -487,7 +485,7 @@ func (c *PowerCollector) collectContainerMetrics(ch chan<- prometheus.Metric, st
 				c.containerGPUWattsDescriptor,
 				prometheus.GaugeValue,
 				container.GPUPower,
-				containerID, containerName, runtime, state,
+				containerID, containerName, string(container.Runtime), state,
 				podID,
 			)
 		}
@@ -498,7 +496,7 @@ func (c *PowerCollector) collectContainerMetrics(ch chan<- prometheus.Metric, st
 				c.containerGPUJoulesDescriptor,
 				prometheus.CounterValue,
 				container.GPUEnergyTotal.Joules(),
-				containerID, containerName, runtime, state,
+				containerID, containerName, string(container.Runtime), state,
 				podID,
 			)
 		}
@@ -516,14 +514,13 @@ func (c *PowerCollector) collectVMMetrics(ch chan<- prometheus.Metric, state str
 	for id, vm := range vms {
 		vmID := sanitizeLabelValue(id)
 		vmName := sanitizeLabelValue(vm.Name)
-		hypervisor := sanitizeLabelValue(string(vm.Hypervisor))
 		for zone, usage := range vm.Zones {
 			zoneName := sanitizeLabelValue(zone.Name())
 			ch <- prometheus.MustNewConstMetric(
 				c.vmCPUJoulesDescriptor,
 				prometheus.CounterValue,
 				usage.EnergyTotal.Joules(),
-				vmID, vmName, hypervisor, state,
+				vmID, vmName, string(vm.Hypervisor), state,
 				zoneName,
 			)
 
@@ -531,7 +528,7 @@ func (c *PowerCollector) collectVMMetrics(ch chan<- prometheus.Metric, state str
 				c.vmCPUWattsDescriptor,
 				prometheus.GaugeValue,
 				usage.Power.Watts(),
-				vmID, vmName, hypervisor, state,
+				vmID, vmName, string(vm.Hypervisor), state,
 				zoneName,
 			)
 		}
