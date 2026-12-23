@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/clock"
 )
 
 const (
@@ -31,6 +32,11 @@ const (
 	defaultPollInterval     = config.DefaultPodInformerPollInterval
 	defaultRequestTimeout   = 10 * time.Second
 	serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+
+	// minOnDemandInterval joins the lookups of one collection into one request. It is not
+	// longer than the default monitor.staleness, so the next collection can always ask
+	// the kubelet again for a container that has just started.
+	minOnDemandInterval = 500 * time.Millisecond
 )
 
 type kubeletPodInformer struct {
@@ -46,8 +52,10 @@ type kubeletPodInformer struct {
 	httpClient   *http.Client
 	refreshGroup singleflight.Group
 
-	mu    sync.RWMutex
-	cache map[string]*ContainerInfo // containerID -> ContainerInfo
+	clock        clock.PassiveClock
+	mu           sync.RWMutex
+	cache        map[string]*ContainerInfo // containerID -> ContainerInfo
+	lastOnDemand time.Time                 // end of the last on-demand refresh, failed or not
 
 	// overridable for testing
 	getRestConfigFunc func(kubeConfigPath string) (*rest.Config, error)
@@ -75,6 +83,7 @@ func NewKubeletInformer(opts ...OptFn) *kubeletPodInformer {
 		kubeConfigPath:    opt.kubeConfigPath,
 		pollInterval:      interval,
 		tokenPath:         serviceAccountTokenPath,
+		clock:             clock.RealClock{},
 		cache:             make(map[string]*ContainerInfo),
 		getRestConfigFunc: getConfig,
 		newClientsetFunc:  func(cfg *rest.Config) (kubernetes.Interface, error) { return kubernetes.NewForConfig(cfg) },
@@ -222,6 +231,27 @@ func (i *kubeletPodInformer) refresh(ctx context.Context) error {
 	return err
 }
 
+// refreshOnMiss refreshes the cache for a container that is not in it, unless another
+// lookup has just done so. The kubelet never lists some containers, such as pause
+// containers, so without the limit each of them would request the whole pod list again.
+// The periodic poll does not count: a container can start right after it.
+func (i *kubeletPodInformer) refreshOnMiss() {
+	i.mu.RLock()
+	recent := i.clock.Since(i.lastOnDemand) < minOnDemandInterval
+	i.mu.RUnlock()
+	if recent {
+		return
+	}
+
+	if err := i.refresh(context.Background()); err != nil {
+		i.logger.Warn("on-demand refresh failed", "error", err)
+	}
+
+	i.mu.Lock()
+	i.lastOnDemand = i.clock.Now()
+	i.mu.Unlock()
+}
+
 func (i *kubeletPodInformer) doRefresh(ctx context.Context) error {
 	token, err := i.readToken()
 	if err != nil {
@@ -287,7 +317,7 @@ func (i *kubeletPodInformer) addContainersToCache(cache map[string]*ContainerInf
 }
 
 // LookupByContainerID retrieves pod details and container name given a containerID.
-// If the containerID is not found in cache, it triggers an immediate refresh.
+// If the containerID is not in the cache, it asks the kubelet again, see refreshOnMiss.
 func (i *kubeletPodInformer) LookupByContainerID(containerID string) (*ContainerInfo, bool, error) {
 	i.mu.RLock()
 	info, found := i.cache[containerID]
@@ -297,10 +327,7 @@ func (i *kubeletPodInformer) LookupByContainerID(containerID string) (*Container
 		return info, true, nil
 	}
 
-	// Trigger immediate refresh for unknown container (coalesced via singleflight)
-	if err := i.refresh(context.Background()); err != nil {
-		i.logger.Warn("on-demand refresh failed", "error", err)
-	}
+	i.refreshOnMiss()
 
 	i.mu.RLock()
 	info, found = i.cache[containerID]
@@ -313,7 +340,7 @@ func (i *kubeletPodInformer) LookupByContainerID(containerID string) (*Container
 }
 
 // LookupContainerID retrieves the ID of the named container of a pod from the cache.
-// If it is not found, it triggers an immediate refresh.
+// If it is not found, it asks the kubelet again, see refreshOnMiss.
 func (i *kubeletPodInformer) LookupContainerID(namespace, podName, containerName string) (string, bool, error) {
 	find := func() (string, bool) {
 		i.mu.RLock()
@@ -330,9 +357,7 @@ func (i *kubeletPodInformer) LookupContainerID(namespace, podName, containerName
 		return id, true, nil
 	}
 
-	if err := i.refresh(context.Background()); err != nil {
-		i.logger.Warn("on-demand refresh failed", "error", err)
-	}
+	i.refreshOnMiss()
 
 	id, found := find()
 	return id, found, nil
