@@ -57,6 +57,10 @@ data:
       podInformer:
         mode: kubelet          # "kubelet" (default) or "apiserver"
         pollInterval: 15s      # Poll interval for kubelet mode (default: 15s)
+    container:
+      runtime:
+        enabled: false # needs the runtime socket mounted; pod containers never use it
+        endpoint: unix:///var/run/docker.sock
     dev:
       fake-cpu-meter:
         enabled: false # DEPRECATED: set cpu.preferredMeters: ["fake"] instead. Overrides cpu.preferredMeters and emits a deprecation warning when true.

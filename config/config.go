@@ -172,6 +172,19 @@ type (
 		ContainerName string `yaml:"containerName"`
 	}
 
+	// ContainerRuntime configures container name lookups from the container runtime's API
+	ContainerRuntime struct {
+		// Enabled turns on name lookups for containers that are not part of a pod
+		Enabled *bool `yaml:"enabled"`
+		// Endpoint is the unix socket of a Docker-compatible API (Docker or Podman)
+		Endpoint string `yaml:"endpoint"`
+	}
+
+	// Container contains settings for containers outside Kubernetes pods
+	Container struct {
+		Runtime ContainerRuntime `yaml:"runtime"`
+	}
+
 	// Platform contains settings for platform power monitoring
 	Platform struct {
 		Redfish Redfish `yaml:"redfish"`
@@ -214,16 +227,17 @@ type (
 	}
 
 	Config struct {
-		Log      Log      `yaml:"log"`
-		Host     Host     `yaml:"host"`
-		Monitor  Monitor  `yaml:"monitor"`
-		Cpu      Cpu      `yaml:"cpu"`
-		Rapl     Rapl     `yaml:"rapl"`
-		Exporter Exporter `yaml:"exporter"`
-		Web      Web      `yaml:"web"`
-		Debug    Debug    `yaml:"debug"`
-		Dev      Dev      `yaml:"dev"` // WARN: do not expose dev settings as flags
-		Kube     Kube     `yaml:"kube"`
+		Log       Log       `yaml:"log"`
+		Host      Host      `yaml:"host"`
+		Monitor   Monitor   `yaml:"monitor"`
+		Cpu       Cpu       `yaml:"cpu"`
+		Rapl      Rapl      `yaml:"rapl"`
+		Exporter  Exporter  `yaml:"exporter"`
+		Web       Web       `yaml:"web"`
+		Debug     Debug     `yaml:"debug"`
+		Dev       Dev       `yaml:"dev"` // WARN: do not expose dev settings as flags
+		Kube      Kube      `yaml:"kube"`
+		Container Container `yaml:"container"`
 
 		// NOTE: Experimental field is a pointer on purpose to
 		// use omitempty to suppress printing (String) Experimental configuration
@@ -353,6 +367,9 @@ const (
 	// DefaultPodInformerPollInterval is also what the kubelet informer uses for a 0s interval.
 	DefaultPodInformerPollInterval = 15 * time.Second
 
+	// defaultContainerRuntimeEndpoint is the Docker daemon socket
+	defaultContainerRuntimeEndpoint = "unix:///var/run/docker.sock"
+
 // WARN:  dev settings shouldn't be exposed as flags as flags are intended for end users
 )
 
@@ -406,6 +423,12 @@ func DefaultConfig() *Config {
 				PollInterval: DefaultPodInformerPollInterval,
 			},
 			ContainerName: "kepler",
+		},
+		Container: Container{
+			Runtime: ContainerRuntime{
+				Enabled:  ptr.To(false),
+				Endpoint: defaultContainerRuntimeEndpoint,
+			},
 		},
 
 		// NOTE: Experimental config will be nil by default and only allocated when needed
@@ -924,6 +947,7 @@ func (c *Config) sanitize() {
 		c.Exporter.Prometheus.DebugCollectors[i] = strings.TrimSpace(c.Exporter.Prometheus.DebugCollectors[i])
 	}
 	c.Kube.Config = strings.TrimSpace(c.Kube.Config)
+	c.Container.Runtime.Endpoint = strings.TrimSpace(c.Container.Runtime.Endpoint)
 
 	if c.Experimental == nil {
 		return
@@ -1055,6 +1079,14 @@ func (c *Config) Validate(skips ...SkipValidation) error {
 				// valid
 			default:
 				errs = append(errs, fmt.Sprintf("invalid dev.fake-gpu-meter.sharingMode: %q, must be \"exclusive\" or \"time-slicing\"", fakeGPU.SharingMode))
+			}
+		}
+	}
+	{ // Container runtime
+		if ptr.Deref(c.Container.Runtime.Enabled, false) {
+			endpoint := c.Container.Runtime.Endpoint
+			if u, err := url.Parse(endpoint); err != nil || u.Scheme != "unix" || u.Host != "" || u.Path == "" {
+				errs = append(errs, fmt.Sprintf("invalid container.runtime.endpoint: %q, must be unix:///path/to/socket", endpoint))
 			}
 		}
 	}
