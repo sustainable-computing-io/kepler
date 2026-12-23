@@ -101,7 +101,7 @@ services:
       - --collector.rapl
       - --collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)
     user: root
-    cap_add: # Add CAP_PERFMON for perf collection (Linux >= 5.8).
+    cap_add: # Add CAP_PERFMON for perf collection (Linux >= 5.8). Debian also needs kernel.perf_event_paranoid=2.
       - PERFMON
     networks:
       - node-exporter-network
