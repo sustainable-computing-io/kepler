@@ -303,6 +303,7 @@ func createPodInformer(cfg *config.Config, logger *slog.Logger) pod.Informer {
 		pod.WithNodeName(cfg.Kube.Node),
 		pod.WithKubeConfig(cfg.Kube.Config),
 		pod.WithPollInterval(cfg.Kube.PodInformer.PollInterval),
+		pod.WithStaleness(cfg.Monitor.Staleness),
 	)
 }
 

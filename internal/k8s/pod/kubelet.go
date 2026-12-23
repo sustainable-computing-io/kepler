@@ -38,6 +38,7 @@ type kubeletPodInformer struct {
 	nodeName       string
 	kubeConfigPath string
 	pollInterval   time.Duration
+	staleness      time.Duration
 	tokenPath      string
 
 	kubeletHost string
@@ -46,8 +47,9 @@ type kubeletPodInformer struct {
 	httpClient   *http.Client
 	refreshGroup singleflight.Group
 
-	mu    sync.RWMutex
-	cache map[string]*ContainerInfo // containerID -> ContainerInfo
+	mu           sync.RWMutex
+	cache        map[string]*ContainerInfo // containerID -> ContainerInfo
+	lastOnDemand time.Time                 // end of the last request made for a lookup, failed or not
 
 	// overridable for testing
 	getRestConfigFunc func(kubeConfigPath string) (*rest.Config, error)
@@ -74,6 +76,7 @@ func NewKubeletInformer(opts ...OptFn) *kubeletPodInformer {
 		nodeName:          opt.nodeName,
 		kubeConfigPath:    opt.kubeConfigPath,
 		pollInterval:      interval,
+		staleness:         opt.staleness,
 		tokenPath:         serviceAccountTokenPath,
 		cache:             make(map[string]*ContainerInfo),
 		getRestConfigFunc: getConfig,
@@ -222,6 +225,37 @@ func (i *kubeletPodInformer) refresh(ctx context.Context) error {
 	return err
 }
 
+// refreshOnMiss refreshes the cache for a container that is not in it, once per collection.
+// The kubelet never lists some containers, such as pause containers, so without the limit
+// each of them would request the whole pod list again. The monitor starts no collection
+// within its staleness after the last successful one, so the next one can ask again.
+func (i *kubeletPodInformer) refreshOnMiss() {
+	i.mu.RLock()
+	recent := time.Since(i.lastOnDemand) < i.staleness
+	i.mu.RUnlock()
+	if recent {
+		return
+	}
+
+	// The periodic poll does not count, also when this lookup joins a running one: the
+	// container may have started after the kubelet answered it.
+	asked := false
+	_, err, _ := i.refreshGroup.Do("refresh", func() (any, error) {
+		asked = true
+		return nil, i.doRefresh(context.Background())
+	})
+	if err != nil {
+		i.logger.Warn("on-demand refresh failed", "error", err)
+	}
+	if !asked {
+		return
+	}
+
+	i.mu.Lock()
+	i.lastOnDemand = time.Now()
+	i.mu.Unlock()
+}
+
 func (i *kubeletPodInformer) doRefresh(ctx context.Context) error {
 	token, err := i.readToken()
 	if err != nil {
@@ -287,7 +321,7 @@ func (i *kubeletPodInformer) addContainersToCache(cache map[string]*ContainerInf
 }
 
 // LookupByContainerID retrieves pod details and container name given a containerID.
-// If the containerID is not found in cache, it triggers an immediate refresh.
+// If the containerID is not in the cache, it asks the kubelet again, see refreshOnMiss.
 func (i *kubeletPodInformer) LookupByContainerID(containerID string) (*ContainerInfo, bool, error) {
 	i.mu.RLock()
 	info, found := i.cache[containerID]
@@ -297,10 +331,7 @@ func (i *kubeletPodInformer) LookupByContainerID(containerID string) (*Container
 		return info, true, nil
 	}
 
-	// Trigger immediate refresh for unknown container (coalesced via singleflight)
-	if err := i.refresh(context.Background()); err != nil {
-		i.logger.Warn("on-demand refresh failed", "error", err)
-	}
+	i.refreshOnMiss()
 
 	i.mu.RLock()
 	info, found = i.cache[containerID]
@@ -313,7 +344,7 @@ func (i *kubeletPodInformer) LookupByContainerID(containerID string) (*Container
 }
 
 // LookupContainerID retrieves the ID of the named container of a pod from the cache.
-// If it is not found, it triggers an immediate refresh.
+// If it is not found, it asks the kubelet again, see refreshOnMiss.
 func (i *kubeletPodInformer) LookupContainerID(namespace, podName, containerName string) (string, bool, error) {
 	find := func() (string, bool) {
 		i.mu.RLock()
@@ -330,9 +361,7 @@ func (i *kubeletPodInformer) LookupContainerID(namespace, podName, containerName
 		return id, true, nil
 	}
 
-	if err := i.refresh(context.Background()); err != nil {
-		i.logger.Warn("on-demand refresh failed", "error", err)
-	}
+	i.refreshOnMiss()
 
 	id, found := find()
 	return id, found, nil
