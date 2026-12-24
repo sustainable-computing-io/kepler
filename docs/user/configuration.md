@@ -237,6 +237,8 @@ monitor:
   minTerminatedEnergyThreshold: 10
 ```
 
+Configure these in the Helm chart through its [values](../../manifests/helm/kepler/README.md#values).
+
 - **interval**: The monitor's refresh interval. All processes with a lifetime less than this interval will be ignored. Setting to 0s disables monitor refreshes. The Helm chart sets it to `30s`.
 
 - **staleness**: Duration after which data computed by the monitor is considered stale and recomputed when requested again (default: 500ms). Especially useful when multiple Prometheus instances are scraping Kepler, ensuring they receive the same data within the staleness window. Should be shorter than the monitor interval.
@@ -245,14 +247,26 @@ monitor:
 
 - **minTerminatedEnergyThreshold**: Minimum energy consumption threshold (in joules) for terminated workloads to be tracked. A terminated workload is tracked when its primary zone energy plus its GPU energy reaches this threshold, so a GPU job that uses little CPU is still kept. This helps filter out short-lived processes that consume minimal energy. Default is 10 joules.
 
-#### Choosing an interval
+#### Choosing the monitor and Prometheus scrape intervals
 
-A shorter interval counts shorter-lived workloads, but Kepler itself uses more CPU, because every refresh reads `/proc` for every process on the node.
+Two intervals affect how much Kepler sees and how much CPU it uses:
 
-- **Long-running services:** use `30s`, the Helm chart default. It has the lowest overhead.
-- **Short batch jobs, such as scientific or HPC workloads:** use `15s` to `20s`, or as low as `5s`, so jobs that run for less than 30 seconds still get energy attributed to them. Lower `minTerminatedEnergyThreshold` too if small jobs matter.
+1. **Monitor interval** (`monitor.interval`): how often Kepler reads energy sensors and `/proc`, and attributes power to workloads.
+2. **Prometheus scrape interval** (`serviceMonitor.interval` in the Helm chart): how often Prometheus reads metrics from Kepler.
 
-Energy metrics are cumulative counters, so the Prometheus scrape interval doesn't need to match the monitor interval for totals to be correct. Scrape more often only if you want finer time resolution in your graphs.
+##### 1. Monitor Interval
+
+A shorter monitor interval catches shorter jobs but costs more CPU, because each refresh reads `/proc` for every process. Kepler misses jobs that start and exit between two refreshes, and the CPU energy a job uses after the last one, so pick an interval well below your job length.
+
+- **Long-running services:** use `30s` or more. It has the lowest overhead.
+- **Short batch jobs, such as scientific or HPC workloads:** use `15s` to `20s`, or as low as `1s`. `ms` values may work but haven't been verified. To read low-energy jobs, it is recommended to lower `minTerminatedEnergyThreshold` as well.
+
+##### 2. Prometheus Scrape Interval
+
+A couple of things to keep in mind about the Prometheus scrape interval:
+
+- **Frequent Prometheus scrapes cost CPU.** A Prometheus scrape refreshes the data when it is older than `staleness`, so a Prometheus scrape every `5s` costs about as much as a `5s` monitor interval.
+- **Infrequent Prometheus scrapes can drop jobs.** Kepler holds terminated workloads until something reads its metrics, up to `maxTerminated`. If more finish before that, Kepler drops the ones that used the least energy, so raise `maxTerminated` or shorten the Prometheus scrape interval. Every read clears them at the next refresh, so with a second Prometheus or the stdout exporter enabled, your Prometheus can miss them.
 
 ### 🗄️ Host Configuration
 
