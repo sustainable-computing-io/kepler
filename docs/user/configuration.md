@@ -245,6 +245,15 @@ monitor:
 
 - **minTerminatedEnergyThreshold**: Minimum energy consumption threshold (in joules) for terminated workloads to be tracked. A terminated workload is tracked when its primary zone energy plus its GPU energy reaches this threshold, so a GPU job that uses little CPU is still kept. This helps filter out short-lived processes that consume minimal energy. Default is 10 joules.
 
+#### Choosing an interval
+
+A shorter interval counts shorter-lived workloads, but Kepler itself uses more CPU, because every refresh reads `/proc` for every process on the node.
+
+- **Long-running services:** use `30s`, the Helm chart default. It has the lowest overhead.
+- **Short batch jobs, such as scientific or HPC workloads:** use `15s` to `20s`, or as low as `5s`, so jobs that run for less than 30 seconds still get energy attributed to them. Lower `minTerminatedEnergyThreshold` too if small jobs matter.
+
+Energy metrics are cumulative counters, so the Prometheus scrape interval doesn't need to match the monitor interval for totals to be correct. Scrape more often only if you want finer time resolution in your graphs.
+
 ### 🗄️ Host Configuration
 
 ```yaml
