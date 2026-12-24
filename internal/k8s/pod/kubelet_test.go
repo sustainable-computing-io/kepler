@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +28,8 @@ import (
 	"k8s.io/client-go/kubernetes"
 	fakeclientset "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/clock"
+	testingclock "k8s.io/utils/clock/testing"
 )
 
 func TestKubeletPodInformer_Name(t *testing.T) {
@@ -164,6 +167,7 @@ func TestKubeletPodInformer_LookupByContainerID_NotFound(t *testing.T) {
 		pollInterval: 1 * time.Second,
 		httpClient:   server.Client(),
 		tokenPath:    tokenFile,
+		clock:        clock.RealClock{},
 		cache:        make(map[string]*ContainerInfo),
 	}
 
@@ -632,6 +636,7 @@ func TestKubeletPodInformer_LookupByContainerID_FoundAfterRefresh(t *testing.T) 
 		kubeletPort: port,
 		tokenPath:   tokenFile,
 		httpClient:  server.Client(),
+		clock:       clock.RealClock{},
 		cache:       make(map[string]*ContainerInfo), // empty cache
 	}
 
@@ -652,6 +657,7 @@ func TestKubeletPodInformer_LookupByContainerID_RefreshFails(t *testing.T) {
 		kubeletPort: 1, // unreachable
 		tokenPath:   tokenFile,
 		httpClient:  &http.Client{Timeout: 100 * time.Millisecond},
+		clock:       clock.RealClock{},
 		cache:       make(map[string]*ContainerInfo),
 	}
 
@@ -908,4 +914,71 @@ func TestKubeletPodInformer_LookupContainerID(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, found)
 	assert.Equal(t, "sidecar-id", id)
+}
+
+// TestKubeletPodInformer_OnDemandRefreshLimit: the lookups of one collection share one
+// request, and the next collection finds a container that the kubelet lists by then.
+func TestKubeletPodInformer_OnDemandRefreshLimit(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		status   int
+		after    time.Duration // time between the two collections
+		poll     bool          // the periodic poll runs before the container is listed
+		requests int32         // requests of the second collection
+		found    bool
+	}{
+		{name: "within the limit", status: http.StatusOK, after: minOnDemandInterval - 1},
+		{name: "after the limit", status: http.StatusOK, after: minOnDemandInterval, requests: 1, found: true},
+		{name: "after a poll", status: http.StatusOK, after: minOnDemandInterval, poll: true, requests: 1, found: true},
+		{name: "kubelet fails", status: http.StatusInternalServerError, after: minOnDemandInterval, requests: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests atomic.Int32
+			var pods atomic.Pointer[corev1.PodList]
+			pods.Store(&corev1.PodList{})
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.WriteHeader(tt.status)
+				_ = json.NewEncoder(w).Encode(pods.Load())
+			}))
+			defer server.Close()
+
+			fakeClock := testingclock.NewFakePassiveClock(time.Now())
+			host, port := parseHostPort(t, server.URL)
+			informer := &kubeletPodInformer{
+				logger:      testLogger(),
+				kubeletHost: host,
+				kubeletPort: port,
+				httpClient:  server.Client(),
+				tokenPath:   writeTokenFile(t, "test-token"),
+				clock:       fakeClock,
+				cache:       make(map[string]*ContainerInfo),
+			}
+
+			// collect does the lookups of one collection and returns whether abc123 was found
+			collect := func() bool {
+				_, _, err := informer.LookupContainerID("default", "no-such-pod", "kepler")
+				require.NoError(t, err)
+				var found bool
+				for _, id := range []string{"pause-1", "abc123", "pause-2"} {
+					_, ok, err := informer.LookupByContainerID(id)
+					require.NoError(t, err)
+					found = found || ok
+				}
+				return found
+			}
+
+			assert.False(t, collect())
+			assert.Equal(t, int32(1), requests.Load())
+
+			fakeClock.SetTime(fakeClock.Now().Add(tt.after))
+			if tt.poll {
+				require.NoError(t, informer.refresh(context.Background()))
+			}
+			pods.Store(createTestPodList()) // the kubelet lists abc123 from now on
+			before := requests.Load()
+			assert.Equal(t, tt.found, collect())
+			assert.Equal(t, tt.requests, requests.Load()-before)
+		})
+	}
 }
