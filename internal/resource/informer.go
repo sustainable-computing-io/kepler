@@ -90,6 +90,9 @@ type resourceInformer struct {
 	podCache    map[string]*Pod
 	pods        *Pods
 
+	// nameResolver names containers outside pods from the container runtime; nil when disabled
+	nameResolver ContainerNameResolver
+
 	// selfContainer is where kepler runs; its ID is resolved through the pod informer
 	// on every refresh, since the kubelet reports a new ID when the container restarts
 	selfContainer  *SelfContainer
@@ -145,6 +148,7 @@ func NewInformer(opts ...OptionFn) (*resourceInformer, error) {
 		},
 
 		podInformer:   opt.podInformer,
+		nameResolver:  opt.nameResolver,
 		selfContainer: opt.selfContainer,
 		podCache:      make(map[string]*Pod),
 		pods: &Pods{
@@ -379,6 +383,35 @@ func (ri *resourceInformer) refreshPods() error {
 	return refreshErrs
 }
 
+// resolveContainerNames replaces the names read from /proc with the container runtime's
+// names, for containers that are not part of a pod. It runs in the same refresh as
+// refreshContainers, before anything is exported, so a container is never exported under
+// the /proc name first and the runtime name later.
+func (ri *resourceInformer) resolveContainerNames() {
+	if ri.nameResolver == nil {
+		return
+	}
+
+	ids := ri.pods.ContainersNoPod
+	if ri.podInformer == nil {
+		ids = make([]string, 0, len(ri.containers.Running))
+		for id := range ri.containers.Running {
+			ids = append(ids, id)
+		}
+	}
+
+	for _, id := range ids {
+		c := ri.containers.Running[id]
+		// only Docker and Podman serve the API the resolver speaks
+		if c == nil || (c.Runtime != DockerRuntime && c.Runtime != PodmanRuntime) {
+			continue
+		}
+		if name, ok := ri.nameResolver.ContainerName(id); ok {
+			c.Name = name
+		}
+	}
+}
+
 func (ri *resourceInformer) refreshNode() error {
 	// Calculate total CPU delta from all running processes
 	procCPUDeltaTotal := float64(0)
@@ -427,6 +460,7 @@ func (ri *resourceInformer) Refresh() error {
 		defer wg.Done()
 		cntrErrs = ri.refreshContainers(containerProcs)
 		podErrs = ri.refreshPods()
+		ri.resolveContainerNames()
 	}()
 
 	go func() {

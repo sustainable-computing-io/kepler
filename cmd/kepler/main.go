@@ -14,6 +14,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/sustainable-computing-io/kepler/config"
+	"github.com/sustainable-computing-io/kepler/internal/containerruntime"
 	"github.com/sustainable-computing-io/kepler/internal/device"
 	"github.com/sustainable-computing-io/kepler/internal/device/gpu"
 	"github.com/sustainable-computing-io/kepler/internal/device/gpu/nvidia"
@@ -186,6 +187,15 @@ func createServices(logger *slog.Logger, cfg *config.Config) ([]service.Service,
 		resource.WithLogger(logger),
 		resource.WithProcFSPath(cfg.Host.ProcFS),
 		resource.WithPodInformer(podInformer),
+	}
+	if ptr.Deref(cfg.Container.Runtime.Enabled, false) {
+		resolver, err := containerruntime.NewDockerResolver(cfg.Container.Runtime.Endpoint,
+			containerruntime.WithLogger(logger))
+		if err != nil {
+			return nil, fmt.Errorf("failed to create container runtime resolver: %w", err)
+		}
+		services = append(services, resolver)
+		resourceOpts = append(resourceOpts, resource.WithContainerNameResolver(resolver))
 	}
 	if podInformer != nil && cfg.Kube.PodName != "" {
 		// "/" only means kepler's own cgroup in a private cgroup namespace; in the host

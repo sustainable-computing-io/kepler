@@ -179,6 +179,11 @@ kube:           # kubernetes related config
     mode: kubelet          # "kubelet" (default, in-cluster only) or "apiserver"
     pollInterval: 15s      # Poll interval for kubelet mode (default: 15s)
 
+container:      # settings for containers outside Kubernetes pods
+  runtime:
+    enabled: false                          # Look up container_name through a Docker-compatible API (default: false)
+    endpoint: unix:///var/run/docker.sock   # Unix socket of the Docker or Podman API
+
 experimental:   # experimental features (no stability guarantees)
   platform:     # platform power monitoring
     redfish:    # redfish BMC power monitoring
@@ -484,6 +489,31 @@ kube:
     - `kubelet`: Polls the local kubelet `/pods` endpoint. Reduces API server load. The kubelet host and port are auto-discovered from the Node object at startup. It authenticates to the kubelet with the service account token of the pod Kepler runs in, so it works only in-cluster, in a pod that mounts its service account token. Without the token, Kepler fails at startup with an error that gives the fix for both cases.
     - `apiserver`: Watches the kube-apiserver for pod events via a shared informer cache. Use it when Kepler runs outside the cluster, with `config` pointing at a kubeconfig.
   - **pollInterval**: How often to poll kubelet for pod data (default: `15s`, kubelet mode only; flag: `--kube.pod-informer-poll-interval`). Must not be negative, in either mode; `0s` uses the default.
+
+### 📛 Container Runtime Configuration
+
+```yaml
+container:
+  runtime:
+    enabled: false                          # Look up container names through the runtime API
+    endpoint: unix:///var/run/docker.sock   # Unix socket of the Docker or Podman API
+```
+
+By default, `container_name` for a Docker or Podman container is the hostname found in the process environment, or the short container ID when there is none. With this option Kepler asks the runtime instead, so `container_name` matches `docker ps`, including for programs that overwrite their environment with a process title, such as nginx and redis.
+
+- **enabled**: Look up container names through the runtime API (default: `false`)
+  - Applies to Docker and Podman containers outside Kubernetes pods. Pod containers keep the name from the pod spec, and containerd and CRI-O containers are not looked up.
+  - Each name is looked up once and kept until the container is removed, so a `docker rename` does not show up while the container is running.
+  - If the socket does not answer when Kepler starts, Kepler logs one warning and continues without the lookup. Restart Kepler once the runtime is up.
+  - If a lookup fails or takes longer than one second, that container keeps the name it would have without this option.
+  - Turning this on changes `container_name` for running containers, which starts new Prometheus series.
+
+- **endpoint**: Unix socket of a Docker-compatible API (default: `unix:///var/run/docker.sock`)
+  - Only `unix://` endpoints are supported, and only one.
+  - When Kepler runs in a container, mount the socket into it, for example `-v /var/run/docker.sock:/var/run/docker.sock`.
+  - For Podman, enable the API socket with `systemctl enable --now podman.socket` and use `unix:///run/podman/podman.sock`. Rootless Podman has one socket per user, at `/run/user/<uid>/podman/podman.sock` (`systemctl --user enable --now podman.socket`).
+
+> ⚠️ **Security**: Access to the Docker socket is equivalent to root on the host, even when the socket is mounted read-only, because the mount flag does not limit what the API accepts. Kepler itself only sends read requests.
 
 ### 🧪 Experimental Configuration
 

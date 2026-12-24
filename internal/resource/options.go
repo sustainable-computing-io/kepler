@@ -13,13 +13,20 @@ import (
 
 // Options contains all the configuration for the ResourceTracker
 type Options struct {
-	logger      *slog.Logger
-	clock       clock.Clock
-	procFSPath  string
-	procReader  allProcReader
-	podInformer pod.Informer
+	logger       *slog.Logger
+	clock        clock.Clock
+	procFSPath   string
+	procReader   allProcReader
+	podInformer  pod.Informer
+	nameResolver ContainerNameResolver
 
 	selfContainer *SelfContainer
+}
+
+// ContainerNameResolver looks up container names from the container runtime
+type ContainerNameResolver interface {
+	// ContainerName returns the runtime's name for the container ID, or false when it has none
+	ContainerName(id string) (string, bool)
 }
 
 // SelfContainer identifies the container kepler runs in
@@ -50,6 +57,13 @@ func WithProcReader(r allProcReader) OptionFn {
 func WithPodInformer(pi pod.Informer) OptionFn {
 	return func(o *Options) {
 		o.podInformer = pi
+	}
+}
+
+// WithContainerNameResolver sets the resolver that names containers outside pods
+func WithContainerNameResolver(r ContainerNameResolver) OptionFn {
+	return func(o *Options) {
+		o.nameResolver = r
 	}
 }
 

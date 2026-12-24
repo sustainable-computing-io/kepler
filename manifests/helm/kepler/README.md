@@ -43,6 +43,8 @@ dashboards:
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | annotations | object | `{}` | Additional annotations to add to all resources |
+| config.container.runtime.enabled | bool | `false` | Look up `container_name` of containers outside pods through a Docker-compatible API. Needs the runtime socket mounted, which this chart does not do. |
+| config.container.runtime.endpoint | string | `"unix:///var/run/docker.sock"` | Unix socket of the Docker or Podman API |
 | config.cpu.preferredMeters | list | `["rapl","hwmon"]` | Ordered preference list of CPU power-meter backends. The first backend that initializes successfully and reports zones is used. Built-in backends: rapl, hwmon, fake. |
 | config.debug.pprof.enabled | bool | `false` | Turn on pprof endpoints |
 | config.dev.fake-cpu-meter.enabled | bool | `false` | DEPRECATED: set cpu.preferredMeters: ["fake"] instead. Overrides cpu.preferredMeters and emits a deprecation warning when true. |
