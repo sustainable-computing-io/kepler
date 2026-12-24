@@ -6,8 +6,9 @@ grafana() {
 	local endpoint="$1"
 	shift
 
-	http --auth admin:admin ":23000/api/$endpoint" "$@"
-
+	local user="${GF_SECURITY_ADMIN_USER:-admin}"
+	local password="${GF_SECURITY_ADMIN_PASSWORD:-admin}"
+	http --auth "${user}:${password}" "127.0.0.1:23000/api/$endpoint" "$@"
 }
 
 search() {

@@ -10,7 +10,7 @@ services:
     image: quay.io/sustainable_computing_io/kepler:latest
     ports:
       # NOTE: Use 28282 for host
-      - 28284:28282
+      - 127.0.0.1:28284:28282
     privileged: true
     volumes:
       - type: bind

@@ -17,7 +17,7 @@ services:
 
     ports:
       # NOTE: Use 28282 for host
-      - 28283:28282
+      - 127.0.0.1:28283:28282
     privileged: true
     volumes:
       - type: bind
@@ -56,7 +56,7 @@ services:
     image: hubblo/scaphandre
     privileged: true
     ports:
-      - 28880:8080
+      - 127.0.0.1:28880:8080
     volumes:
       - type: bind
         source: /proc
@@ -64,25 +64,28 @@ services:
       - type: bind
         source: /sys/class/powercap
         target: /sys/class/powercap
+        read_only: true
     command: [prometheus]
     networks:
       - scaph-network
 
   node-exporter:
     image: quay.io/prometheus/node-exporter:latest
-    pid: host
     ports:
-      - 29100:9100
+      - 127.0.0.1:29100:9100
     volumes:
       - type: bind
         source: /proc
         target: /host/proc
+        read_only: true
       - type: bind
         source: /sys
         target: /host/sys
+        read_only: true
       - type: bind
         source: /
         target: /rootfs
+        read_only: true
     command:
       # - --log.level=debug
       - --path.procfs=/host/proc
@@ -98,20 +101,20 @@ services:
       - --collector.rapl
       - --collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)
     user: root
-    cap_add: # Add capabilities for perf collection.
-      - SYS_ADMIN
-      - SYS_PTRACE
+    cap_add: # Add CAP_PERFMON for perf collection (Linux >= 5.8). Debian also needs kernel.perf_event_paranoid=2.
+      - PERFMON
     networks:
       - node-exporter-network
 
   sushy-static:
     image: quay.io/metal3-io/sushy-tools:latest
     ports:
-      - 28001:8001
+      - 127.0.0.1:28001:8001
     volumes:
       - type: bind
         source: ../../hack/mockups
         target: /mockups
+        read_only: true
     command:
       - sushy-static
       - -m

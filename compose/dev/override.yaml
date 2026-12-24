@@ -7,12 +7,14 @@ services:
       - type: bind
         source: ./dev/grafana/dashboards/dev
         target: /var/lib/grafana/dashboards/dev
+        read_only: true
 
   prometheus:
     volumes:
       - type: bind
         source: ./dev/prometheus/scrape-configs/dev.yaml
         target: /etc/prometheus/scrape-configs/dev.yaml
+        read_only: true
 
     networks:
       - kepler-dev

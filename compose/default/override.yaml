@@ -9,6 +9,7 @@ services:
       - type: bind
         source: ../default/prometheus/scrape-configs/latest.yaml
         target: /etc/prometheus/scrape-configs/latest.yaml
+        read_only: true
 
   grafana:
     environment:
@@ -18,3 +19,4 @@ services:
       - type: bind
         source: ../default/grafana/dashboards/latest/
         target: /var/lib/grafana/dashboards/kepler
+        read_only: true
