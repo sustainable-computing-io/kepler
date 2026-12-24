@@ -365,7 +365,7 @@ exporter:
   - `debugCollectors`: List of debug collectors to enable (default: `["go"]`; available: "go", "process")
   - `metricsLevel`: List of metric levels to expose. Controls the granularity of metrics exported:
     - `node`: Node-level metrics (system-wide power consumption)
-    - `process`: Process-level metrics (per-process power consumption)
+    - `process`: Process-level metrics (per-process power consumption). The Helm chart leaves this level out by default, because every new process creates new time series.
     - `container`: Container-level metrics (per-container power consumption)
     - `vm`: Virtual machine-level metrics (per-VM power consumption)
     - `pod`: Pod-level metrics (per-pod power consumption in Kubernetes)

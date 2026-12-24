@@ -456,7 +456,7 @@ Look for key metrics like:
 
 - `kepler_node_cpu_watts`
 - `kepler_container_cpu_watts`
-- `kepler_process_cpu_watts`
+- `kepler_pod_cpu_watts`
 
 ## Configuration Options
 
