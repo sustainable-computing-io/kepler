@@ -63,7 +63,7 @@ dashboards:
 | config.experimental.platform.redfish.nodeName | string | `""` | Node name to use (overrides Kubernetes node name and hostname fallback) |
 | config.exporter.prometheus.debugCollectors | list | `["go"]` | Extra Go runtime collectors to expose |
 | config.exporter.prometheus.enabled | bool | `true` | Expose Prometheus metrics |
-| config.exporter.prometheus.metricsLevel | list | `["node","process","container","vm","pod"]` | Metric levels to export |
+| config.exporter.prometheus.metricsLevel | list | `["node","container","vm","pod"]` | Metric levels to export: node, process, container, vm, pod. `process` is off by default, because it creates new series for every process. |
 | config.exporter.stdout.enabled | bool | `false` | Print metrics to stdout |
 | config.exporter.stdout.interval | string | `"2s"` | Power table refresh interval; must be greater than zero |
 | config.host.procfs | string | `"/host/proc"` | Path to the host procfs inside the container |
