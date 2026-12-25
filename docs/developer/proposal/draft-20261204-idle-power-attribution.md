@@ -9,7 +9,7 @@
 - **Approvers**:
 - **Editor**:
 - **Created**: 2026-12-04
-- **Last Updated**: 2026-12-24
+- **Last Updated**: 2026-12-25
 
 Tracker: [sustainable-computing-io/kepler#2470](https://github.com/sustainable-computing-io/kepler/issues/2470).
 
@@ -19,7 +19,7 @@ Kepler already splits node CPU energy into active and idle using node CPU usage,
 
 ## Problem Statement
 
-A CPU, GPU, or other meter continues to draw power when no workload is doing useful work. If that baseline is mixed into workload energy, jobs look more expensive than the work they caused. If it is dropped from the model entirely, chargeback and SCI-style accounting miss a large share of node power (the [Idle Power Matters](https://sustainable-computing.io/blog/idle-power-matters-kepler-metrics/) post cites SPECpower-style idle in the 20–60% range of power at max utilization). That 20–60% range fits older servers best: across the 278 published SPECpower_ssj2008 single-server results with hardware from 2009–2012, idle is a median 30% of full-load wall power (p10–p90 22–46%). On newer hardware the share is lower: across the 524 single-server results with hardware from 2017 or later, it is a median 21% (p10–p90 13–34%).
+A CPU, GPU, or other meter continues to draw power when no workload is doing useful work. If that baseline is mixed into workload energy, jobs look more expensive than the work they caused. If it is dropped from the model entirely, chargeback and SCI-style accounting miss a large share of node power (the [Idle Power Matters](https://sustainable-computing.io/blog/idle-power-matters-kepler-metrics/) post cites SPECpower-style idle in the 20–60% range of power at max utilization). That 20–60% range fits older servers best: across the 270 compliant SPECpower_ssj2008 single-server results with hardware from 2009–2012, idle is a median 30% of full-load wall power (p10–p90 22–46%). On newer hardware the share is lower: across the 524 single-server results with hardware from 2017 or later, it is a median 21% (p10–p90 13–34%).
 
 The 0.10 rewrite kept a node-level CPU idle series but stopped giving processes, containers, pods, and VMs an idle share. GPU monitoring (EP-003) uses a different idle rule: minimum power observed when the device has no compute processes, or a configured watt value. Those two stories are not the same method, and neither matches the extraction methods this proposal catalogs.
 
@@ -136,13 +136,13 @@ The following are candidate methods from working-group discussion. They are not 
 #### zero_usage
 
 - Estimate: power when utilization U ≈ 0, often a low percentile (for example 5%). This is the previous Kepler “min at idle” idea and is close in spirit to GPU min-observed-on-true-idle.
-- Confidence: sample saturation × stability, form `((1 - e^{-n / n_0}) · (1 - CV_idle))`, typically 0.60–0.90. Confidence falls as U leaves 0.
+- Confidence: sample saturation × stability, form `((1 - e^{-n / n_0}) · (1 - CV_idle))`, typically 0.60–0.90. Sample saturation `1 - e^{-n / n_0}` grows with the true-idle sample count `n` toward the saturation scale `n_0`; measurement stability `1 - CV_idle` uses `CV_idle`, the coefficient of variation of the idle power samples. Confidence falls as U leaves 0.
 - Trade-off: needs periods of true idle; busy nodes never update; GPU already implements a process-list version of this. A first min-observed sample can undercount later rest power: on an A10 in #2654 the baseline was 9.8 W before load and the card rested near 16 W after a job.
 
 #### intercept
 
 - Estimate: fit power P against utilization U and take the intercept at U = 0. Linear, piecewise-linear (`pwl_intercept`), or polynomial (`poly_intercept`) forms are all usable. A form of this was used in a previous Kepler cycle. On servers where power drops sharply only when nothing runs at all, a fit over active load points (for example 10–50%) misses that drop, so the intercept estimates idle plus activation rather than idle alone. Call this quantity extrapolated idle to distinguish it from the idle defined above; whether to rename it or drop it from the idle-extraction list is left open.
-- Confidence: goodness-of-fit such as R² measures how well the curve fits the observed active-load readings, not how close the intercept is to idle. Across the 524 SPECpower_ssj2008 single-server results with hardware from 2017 or later, linear fits over 10–50% load have a median R² of 0.9985, yet the intercept is a median 42% above measured idle, because the step from idle to 10% load (median 67% of idle) is much larger than each later 10-point step (about 26%). A confidence story for an idle estimate needs actual near-idle observations.
+- Confidence: goodness-of-fit such as R² measures how well the curve fits the observed active-load readings, not how close the intercept is to idle. Across the 524 SPECpower_ssj2008 single-server results with hardware from 2017 or later, linear fits over 10–50% load have a median R² of 0.9985, yet the intercept is a median 42% above measured idle, because the step from idle to 10% load (median 67% of idle) is much larger than each later 10-point step up to 50% load (about 26%). A confidence story for an idle estimate needs actual near-idle observations.
 - Growth is not necessarily linear; it is hardware-dependent. Linear is the simplest model.
 - Trade-off: can produce an estimate on a busy node, but without near-idle readings that estimate includes activation; a linear fit can be wrong; needs a documented window and features (CPU util alone may be insufficient).
 
@@ -274,6 +274,8 @@ Workload idle metric names are an open question. Do not add `kepler_container_cp
   - **Mitigation**: New name or explicit deprecation.
 - **Risk**: Overlap with #2773 (context-resident GPU draw) and #2654 (post-load GPU floor vs first min-observed).
   - **Mitigation**: Keep activation inside dynamic; treat those as open question 8 rather than a third series in this draft.
+- **Risk**: The SPECpower_ssj2008 figures cited here are whole-server wall power rather than RAPL package/DRAM domains.
+  - **Mitigation**: CPU idle share and intercept behavior need live RAPL measurements before choosing a default.
 
 ## Alternatives Considered
 
