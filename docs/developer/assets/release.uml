@@ -31,8 +31,8 @@ end
 group Build Process
     Runner -> Runner: Install dependencies
     note right: make deps
-    Runner -> Runner: Build container image
-    note right: make image
+    Runner -> Runner: Build multi-arch container images
+    note right: make image-multi
 end
 
 == Release Creation ==
@@ -41,8 +41,8 @@ Runner -> SR: Create GitHub Release
 note right: Using softprops/action-gh-release\nwith extracted version
 
 == Publish ==
-Runner -> Registry: Push container image
-note right: make push
+Runner -> Registry: Push multi-arch container images
+note right: make push-multi
 
 == Complete ==
 Runner --> SR: Workflow complete
