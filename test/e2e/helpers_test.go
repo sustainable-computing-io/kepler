@@ -218,7 +218,9 @@ func (k *KeplerInstance) stop() error {
 	}
 
 	// Send SIGTERM for graceful shutdown
-	_ = k.cmd.Process.Signal(syscall.SIGTERM)
+	if err := k.cmd.Process.Signal(syscall.SIGTERM); err == os.ErrProcessDone {
+		return nil
+	}
 
 	done := make(chan error, 1)
 	go func() {
@@ -230,8 +232,8 @@ func (k *KeplerInstance) stop() error {
 	case <-time.After(10 * time.Second):
 		_ = k.cmd.Process.Kill() // Force kill on timeout
 		return fmt.Errorf("kepler did not stop gracefully")
-	case <-done:
-		return nil
+	case err := <-done:
+		return err
 	}
 }
 
@@ -243,14 +245,6 @@ func (k *KeplerInstance) MetricsURL() string {
 // BaseURL returns the base URL for the Kepler server
 func (k *KeplerInstance) BaseURL() string {
 	return fmt.Sprintf("http://localhost:%d", k.port)
-}
-
-// PID returns the Kepler process PID
-func (k *KeplerInstance) PID() int {
-	if k.cmd == nil || k.cmd.Process == nil {
-		return 0
-	}
-	return k.cmd.Process.Pid
 }
 
 // IsRunning returns true if Kepler is running
@@ -303,7 +297,7 @@ func WithWorkDir(dir string) workloadOption {
 	return func(c *workloadConfig) { c.dir = dir }
 }
 
-// StartWorkload starts a stress workload
+// StartWorkload starts stress-ng and waits for all requested CPU workers.
 func StartWorkload(t *testing.T, opts ...workloadOption) *Workload {
 	t.Helper()
 
@@ -330,15 +324,11 @@ func StartWorkload(t *testing.T, opts ...workloadOption) *Workload {
 
 	w := &Workload{cmd: cmd, name: cfg.name}
 
-	time.Sleep(500 * time.Millisecond)
-	w.workerPIDs = findChildPIDs(cmd.Process.Pid)
-
-	t.Logf("Workload %q started: PID=%d, workers=%v", cfg.name, cmd.Process.Pid, w.workerPIDs)
-
 	t.Cleanup(func() {
 		_ = w.Stop() // Best-effort cleanup
 	})
 
+	waitForStressNGCPUWorkerPIDs(t, w, cfg.cpuWorkers)
 	return w
 }
 
@@ -375,10 +365,10 @@ func findChildPIDs(parentPID int) []int {
 
 // waitForStressNGCPUWorkerPIDs waits until parent has exactly want children
 // whose comm starts with "stress-ng-cpu", then records them on w.
-func waitForStressNGCPUWorkerPIDs(t *testing.T, w *Workload, want int, timeout time.Duration) {
+func waitForStressNGCPUWorkerPIDs(t *testing.T, w *Workload, want int) {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(t.Context(), waitForLoad)
 	defer cancel()
 
 	err := common.WaitForCondition(ctx, 200*time.Millisecond, func() bool {
@@ -401,7 +391,7 @@ func waitForStressNGCPUWorkerPIDs(t *testing.T, w *Workload, want int, timeout t
 
 // Stop stops the workload
 func (w *Workload) Stop() error {
-	if w.cmd == nil || w.cmd.Process == nil {
+	if w.cmd == nil || w.cmd.Process == nil || w.cmd.Process.Signal(syscall.Signal(0)) == os.ErrProcessDone {
 		return nil
 	}
 
@@ -424,8 +414,8 @@ func (w *Workload) Stop() error {
 		}
 		_ = w.cmd.Process.Kill()
 		return fmt.Errorf("workload killed")
-	case <-done:
-		return nil
+	case err := <-done:
+		return err
 	}
 }
 
@@ -478,72 +468,34 @@ func WaitForValidCPUMetrics(t *testing.T, scraper *common.MetricsScraper, timeou
 	return true
 }
 
-func waitForMatchingMetric(
-	t *testing.T,
-	scraper *common.MetricsScraper,
-	pid int,
-	metricName string,
-	interval time.Duration,
-	timeout time.Duration,
-	match func(common.Metric) bool,
-) (common.Metric, bool) {
+// waitForWorkerMetrics waits for a positive sample from every worker. Check all
+// PIDs on each scrape because the next refresh clears exported terminations.
+func waitForWorkerMetrics(t *testing.T, scraper *common.MetricsScraper, w *Workload, name, state string) map[int]common.Metric {
 	t.Helper()
+	require.NotEmpty(t, w.PIDs())
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), waitForLoad)
 	defer cancel()
 
-	pidStr := strconv.Itoa(pid)
-	var matchedMetric common.Metric
-
-	err := common.WaitForCondition(ctx, interval, func() bool {
-		metrics, err := scraper.ScrapeMetric(metricName)
+	matched := make(map[int]common.Metric)
+	err := common.WaitForCondition(ctx, time.Second, func() bool {
+		metrics, err := scraper.ScrapeMetric(name)
 		if err != nil {
 			return false
 		}
-		for _, m := range metrics {
-			if m.Labels["pid"] == pidStr && match(m) {
-				matchedMetric = m
-				return true
+		for _, pid := range w.PIDs() {
+			pidStr := strconv.Itoa(pid)
+			for _, m := range metrics {
+				if m.Labels["pid"] == pidStr && m.Labels["state"] == state && m.Value > 0 {
+					matched[pid] = m
+					break
+				}
 			}
 		}
-		return false
+		return len(matched) == len(w.PIDs())
 	})
-	if err != nil {
-		return common.Metric{}, false
-	}
-
-	return matchedMetric, true
-}
-
-// WaitForProcessInMetrics waits for a process to appear in metrics
-func WaitForProcessInMetrics(t *testing.T, scraper *common.MetricsScraper, pid int, timeout time.Duration) bool {
-	t.Helper()
-
-	// There is no specific match condition for this function, so just return true if the metric is found
-	match := func(m common.Metric) bool {
-		return true
-	}
-
-	_, found := waitForMatchingMetric(t, scraper, pid, "kepler_process_cpu_watts", 1*time.Second, timeout, match)
-	if !found {
-		return false
-	}
-
-	t.Logf("Found PID=%d in metrics", pid)
-	return true
-}
-
-// WaitForNonZeroProcessPower waits for a process to show non-zero power
-func WaitForNonZeroProcessPower(t *testing.T, scraper *common.MetricsScraper, pid int, timeout time.Duration) (float64, bool) {
-	t.Helper()
-
-	// Since there was a match condition for this function, this checks if the metric value is greater than zero
-	match := func(m common.Metric) bool {
-		return m.Value > 0
-	}
-
-	metric, found := waitForMatchingMetric(t, scraper, pid, "kepler_process_cpu_watts", 1*time.Second, timeout, match)
-	return metric.Value, found
+	require.NoError(t, err, "expected positive %s for %s workers %v, matched %v", name, state, w.PIDs(), matched)
+	return matched
 }
 
 // FindWorkloadPower searches for a workload's power in a metrics snapshot.
@@ -573,22 +525,4 @@ func findWorkloadRunningMetric(snapshot *common.MetricsSnapshot, w *Workload, na
 		}
 	}
 	return value, found
-}
-
-// WaitForTerminatedProcess waits for a process to appear in metrics with state=terminated
-func WaitForTerminatedProcess(t *testing.T, scraper *common.MetricsScraper, pid int, timeout time.Duration) (energy float64, found bool) {
-	t.Helper()
-
-	// Since there was a match condition for this function, this checks if the metric has the label state=terminated
-	match := func(m common.Metric) bool {
-		return m.Labels["state"] == "terminated"
-	}
-
-	metric, found := waitForMatchingMetric(t, scraper, pid, "kepler_process_cpu_joules_total", 2*time.Second, timeout, match)
-	if !found {
-		return 0, false
-	}
-
-	t.Logf("Found terminated PID=%d with energy=%.4f J", pid, metric.Value)
-	return metric.Value, true
 }

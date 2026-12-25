@@ -67,7 +67,7 @@ sudo ./bin/kepler-e2e.test -test.v
 
 ```bash
 # Run a single test
-sudo ./bin/kepler-e2e.test -test.v -test.run TestKeplerStarts
+sudo ./bin/kepler-e2e.test -test.v -test.run TestExpectedMetricsPresent
 
 # Run tests matching a pattern
 sudo ./bin/kepler-e2e.test -test.v -test.run "TestMetrics.*"
@@ -111,7 +111,9 @@ make test-e2e
 sudo ./bin/kepler-e2e.test -test.v -test.run TestGPU
 ```
 
-On a real GPU, three more tests run:
+`TestGPUNodeMetrics` checks device labels, GPU info and nonnegative power on both real and fake GPUs. It verifies that each GPU reports active and idle power even at zero and that they add up to the total.
+
+Three additional tests exercise real hardware.
 
 - `TestGPURealHardware`: the GPU is an NVIDIA device with an NVML UUID, and it draws power
 - `TestGPUPowerMatchesNvidiaSMI`: Kepler's GPU power matches `nvidia-smi` within 5% or 3 W, whichever is larger
@@ -137,7 +139,7 @@ Then paste the `--- PASS`, `--- FAIL` and `--- SKIP` lines from `gpu-e2e.log` in
 
 - The container needs `nvidia-smi` from the NVIDIA driver, Go, and a C compiler: `make test-e2e` builds with `CGO_ENABLED=1`
 - You usually run as root in the container, so leave out `sudo`
-- Most GPU containers cannot run Docker, so `TestGPUWorkloadAttribution` skips with "docker not found" and the other six GPU tests run. The load test needs a machine with Docker set up for GPUs, like the CNCF runner
+- Most GPU containers cannot run Docker, so `TestGPUWorkloadAttribution` skips with "docker not found" and the remaining real GPU tests run. The load test needs a machine with Docker set up for GPUs, like the CNCF runner
 - Persistence mode is set on the host, and the container may not be allowed to change it. Check it with `nvidia-smi --query-gpu=persistence_mode --format=csv`; with it off, Kepler's idle baseline can start too high
 - Such a container cannot run a Kubernetes cluster, so it only covers these e2e tests, not the Kubernetes ones
 
@@ -150,7 +152,7 @@ The e2e tests are organized by concern across multiple files:
 | `suite_test.go`      | Test configuration, timing constants, and shared setup functions                       |
 | `helpers_test.go`    | Test utilities: `KeplerInstance`, `MetricsScraper`, `Workload`, polling helpers        |
 | `kepler_test.go`     | Core functionality: startup, shutdown, metrics endpoint, build info                    |
-| `metrics_test.go`    | Metric format validation: required labels, non-negative values, multiple scrapes       |
+| `metrics_test.go`    | Metric format validation: required labels, non-negative values                         |
 | `invariants_test.go` | Energy conservation laws: Total = Active + Idle, process power attribution             |
 | `workload_test.go`   | Workload detection: stress-ng detection, power changes under load, terminated tracking |
 | `gpu_test.go`        | GPU metrics on a real GPU, or the fake GPU with `-gpu.fake`; GPU load attribution      |
@@ -164,7 +166,7 @@ monitor:
   interval: 3s              # Collection interval
   staleness: 500ms          # Max data staleness (keep below interval)
   maxTerminated: 100        # Track up to 100 terminated processes
-  minTerminatedEnergyThreshold: 1  # 1 joule minimum for terminated tracking
+  minTerminatedEnergyThreshold: 0  # Retain workers even below 1 joule
 ```
 
 ## What Is Covered
@@ -206,11 +208,12 @@ Custom configurations passed through `-kepler.config` must also enable GPU metri
 
 ### Workload Detection
 
-- Stress workloads appear in process metrics
-- Power increases under CPU load
-- Power decreases after load removal
+- Each `stress-ng` CPU worker has a positive power reading and process metadata
+- Node CPU usage increases under load
 - Multiple workloads are individually attributed
-- Terminated processes tracked with `state=terminated`
+- Stopped workers no longer draw running power and report positive energy with `state=terminated`
+
+For `TestTerminatedWorkloadTracking`, keep terminated workload tracking enabled and set `monitor.minTerminatedEnergyThreshold` to `0` in custom configurations. The test checks that both workers report positive energy after exit, even on low-power hosts.
 
 ## What Is NOT Covered (and Why)
 
@@ -311,7 +314,7 @@ make test-e2e-k8s
 | `pod_test.go`        | Pod metrics presence, labels, and non-negative values                 |
 | `container_test.go`  | Container metrics presence, labels, and non-negative values           |
 | `hierarchy_test.go`  | Pod-container hierarchy validation (pod_id linkage)                   |
-| `workload_test.go`   | Workload detection, power attribution, energy accumulation            |
+| `workload_test.go`   | Workload power attribution, energy accumulation                       |
 | `terminated_test.go` | Terminated pod/container tracking                                     |
 | `invariants_test.go` | Power attribution invariants (pod=Σcontainers, container=Σprocesses)  |
 | `gpu_test.go`        | Fake-GPU container and pod GPU series on the Kind overlay             |
@@ -450,7 +453,7 @@ When adding new e2e tests, follow these guidelines:
 1. **Use existing helpers**: `setupKeplerForTest()`, `MetricsScraper`, `StartWorkload()`
 2. **Use `t.Helper()`**: Mark helper functions appropriately
 3. **Use `t.Cleanup()`**: Register cleanup functions instead of defer in helpers
-4. **Prefer polling over sleeping**: Use `WaitForValidCPUMetrics()`, `WaitForProcessInMetrics()` helpers
+4. **Prefer polling over sleeping**: Use the `WaitForValidCPUMetrics()` and `common.WaitForCondition()` helpers
 5. **Log diagnostic information**: Use `t.Logf()` for debugging
 6. **Keep tests independent**: Each test should start fresh without depending on other tests
 
