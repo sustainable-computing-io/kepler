@@ -51,6 +51,7 @@ func NewCPUInfoCollector(procPath, nodeName string) (*cpuInfoCollector, error) {
 
 // newCPUInfoCollectorWithFS injects a procFS interface
 func newCPUInfoCollectorWithFS(fs procFS, nodeName string) *cpuInfoCollector {
+	nodeName = sanitizeLabelValue(nodeName)
 	return &cpuInfoCollector{
 		fs: fs,
 		desc: prom.NewDesc(
@@ -80,10 +81,10 @@ func (c *cpuInfoCollector) Collect(ch chan<- prom.Metric) {
 			prom.GaugeValue,
 			1,
 			fmt.Sprintf("%d", ci.Processor),
-			ci.VendorID,
-			ci.ModelName,
-			ci.PhysicalID,
-			ci.CoreID,
+			sanitizeLabelValue(ci.VendorID),
+			sanitizeLabelValue(ci.ModelName),
+			sanitizeLabelValue(ci.PhysicalID),
+			sanitizeLabelValue(ci.CoreID),
 		)
 	}
 }
