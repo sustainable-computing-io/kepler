@@ -6,6 +6,7 @@ package collector
 import (
 	"fmt"
 	"log/slog"
+	"strconv"
 	"sync"
 	"time"
 
@@ -280,9 +281,9 @@ func (c *PowerCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 
 	if c.metricsLevel.IsProcessEnabled() {
-		c.collectProcessCPUTimeMetrics(ch, snapshot.ProcessesForCPUTime())
+		c.collectProcessCPUTimeMetrics(ch, snapshot.Processes, snapshot.ProcessesForCPUTime())
 		c.collectProcessMetrics(ch, "running", snapshot.Processes)
-		c.collectProcessMetrics(ch, "terminated", snapshot.TerminatedProcessesForMetrics())
+		c.collectProcessMetrics(ch, "terminated", mergeSanitizedTerminatedProcesses(snapshot.TerminatedProcessesForMetrics()))
 	}
 
 	if c.metricsLevel.IsContainerEnabled() {
@@ -365,15 +366,108 @@ func (c *PowerCollector) collectNodeMetrics(ch chan<- prometheus.Metric, node *m
 	}
 }
 
-// collectProcessCPUTimeMetrics converts the monitor's CPU-time records to metrics.
-func (c *PowerCollector) collectProcessCPUTimeMetrics(ch chan<- prometheus.Metric, processes []*monitor.Process) {
+// processLabelSet holds the sanitized Prometheus label values that identify a
+// process series within a node and state.
+type processLabelSet struct {
+	pid         string
+	comm        string
+	exe         string
+	procType    string
+	containerID string
+	vmID        string
+}
+
+func sanitizedProcessLabels(proc *monitor.Process) processLabelSet {
+	return processLabelSet{
+		pid:         proc.StringID(),
+		comm:        sanitizeLabelValue(proc.Comm),
+		exe:         sanitizeLabelValue(proc.Exe),
+		procType:    string(proc.Type),
+		containerID: sanitizeLabelValue(proc.ContainerID),
+		vmID:        sanitizeLabelValue(proc.VirtualMachineID),
+	}
+}
+
+// mergeProcessUsage merges two terminated lifetimes sharing the same sanitized
+// label set, keeping power and CPU time from the newer lifetime and summing
+// CPU and GPU energy (matching Snapshot.TerminatedProcessesForMetrics).
+func mergeProcessUsage(a, b *monitor.Process) *monitor.Process {
+	newer, older := a, b
+	if b.StartTime > a.StartTime {
+		newer, older = b, a
+	}
+	merged := newer.Clone()
+	merged.GPUEnergyTotal += older.GPUEnergyTotal
+	for zone, usage := range older.Zones {
+		total := merged.Zones[zone]
+		total.EnergyTotal += usage.EnergyTotal
+		merged.Zones[zone] = total
+	}
+	return merged
+}
+
+// mergeSanitizedTerminatedProcesses combines terminated process records whose
+// exported labels collide after UTF-8 sanitization.
+func mergeSanitizedTerminatedProcesses(processes monitor.Processes) monitor.Processes {
+	if len(processes) <= 1 {
+		return processes
+	}
+	groups := make(map[processLabelSet]*monitor.Process, len(processes))
 	for _, proc := range processes {
+		key := sanitizedProcessLabels(proc)
+		if existing := groups[key]; existing != nil {
+			groups[key] = mergeProcessUsage(existing, proc)
+			continue
+		}
+		groups[key] = proc
+	}
+	if len(groups) == len(processes) {
+		return processes
+	}
+	merged := make(monitor.Processes, len(groups))
+	i := 0
+	for _, proc := range groups {
+		merged[strconv.Itoa(i)] = proc
+		i++
+	}
+	return merged
+}
+
+// collectProcessCPUTimeMetrics converts the monitor's CPU-time records to metrics,
+// deduplicating on the sanitized label set so colliding lifetimes do not emit
+// duplicate series. Running processes take precedence; otherwise the latest
+// lifetime wins.
+func (c *PowerCollector) collectProcessCPUTimeMetrics(ch chan<- prometheus.Metric, running monitor.Processes, processes []*monitor.Process) {
+	var selected map[processLabelSet]*monitor.Process
+	for _, proc := range processes {
+		labels := sanitizedProcessLabels(proc)
+		if running[labels.pid] == proc {
+			ch <- prometheus.MustNewConstMetric(
+				c.processCPUTimeDescriptor,
+				prometheus.CounterValue,
+				proc.CPUTotalTime,
+				labels.pid, labels.comm, labels.exe, labels.procType,
+				labels.containerID, labels.vmID,
+			)
+			continue
+		}
+		if r := running[labels.pid]; r != nil && labels == sanitizedProcessLabels(r) {
+			continue
+		}
+		if selected == nil {
+			selected = make(map[processLabelSet]*monitor.Process)
+		}
+		if old := selected[labels]; old == nil || proc.StartTime > old.StartTime {
+			selected[labels] = proc
+		}
+	}
+	for labels, proc := range selected {
 		ch <- prometheus.MustNewConstMetric(
 			c.processCPUTimeDescriptor,
 			prometheus.CounterValue,
 			proc.CPUTotalTime,
-			proc.StringID(), sanitizeLabelValue(proc.Comm), sanitizeLabelValue(proc.Exe), string(proc.Type),
-			sanitizeLabelValue(proc.ContainerID), sanitizeLabelValue(proc.VirtualMachineID),
+			labels.pid, labels.comm, labels.exe, labels.procType,
+			labels.containerID, labels.vmID,
 		)
 	}
 }
@@ -387,19 +481,15 @@ func (c *PowerCollector) collectProcessMetrics(ch chan<- prometheus.Metric, stat
 
 	// No need to lock, already done by the calling function
 	for _, proc := range processes {
-		pid := proc.StringID()
-		comm := sanitizeLabelValue(proc.Comm)
-		exe := sanitizeLabelValue(proc.Exe)
-		containerID := sanitizeLabelValue(proc.ContainerID)
-		vmID := sanitizeLabelValue(proc.VirtualMachineID)
+		labels := sanitizedProcessLabels(proc)
 		for zone, usage := range proc.Zones {
 			zoneName := sanitizeLabelValue(zone.Name())
 			ch <- prometheus.MustNewConstMetric(
 				c.processCPUJoulesDescriptor,
 				prometheus.CounterValue,
 				usage.EnergyTotal.Joules(),
-				pid, comm, exe, string(proc.Type), state,
-				containerID, vmID,
+				labels.pid, labels.comm, labels.exe, labels.procType, state,
+				labels.containerID, labels.vmID,
 				zoneName,
 			)
 
@@ -407,8 +497,8 @@ func (c *PowerCollector) collectProcessMetrics(ch chan<- prometheus.Metric, stat
 				c.processCPUWattsDescriptor,
 				prometheus.GaugeValue,
 				usage.Power.Watts(),
-				pid, comm, exe, string(proc.Type), state,
-				containerID, vmID,
+				labels.pid, labels.comm, labels.exe, labels.procType, state,
+				labels.containerID, labels.vmID,
 				zoneName,
 			)
 		}
@@ -419,8 +509,8 @@ func (c *PowerCollector) collectProcessMetrics(ch chan<- prometheus.Metric, stat
 				c.processGPUWattsDescriptor,
 				prometheus.GaugeValue,
 				proc.GPUPower,
-				pid, comm, exe, string(proc.Type), state,
-				containerID, vmID,
+				labels.pid, labels.comm, labels.exe, labels.procType, state,
+				labels.containerID, labels.vmID,
 			)
 		}
 
@@ -430,8 +520,8 @@ func (c *PowerCollector) collectProcessMetrics(ch chan<- prometheus.Metric, stat
 				c.processGPUJoulesDescriptor,
 				prometheus.CounterValue,
 				proc.GPUEnergyTotal.Joules(),
-				pid, comm, exe, string(proc.Type), state,
-				containerID, vmID,
+				labels.pid, labels.comm, labels.exe, labels.procType, state,
+				labels.containerID, labels.vmID,
 			)
 		}
 	}

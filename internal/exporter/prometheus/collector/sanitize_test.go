@@ -360,3 +360,196 @@ func TestOtherCollectorsSanitizeInvalidUTF8Labels(t *testing.T) {
 			map[string]string{"node_name": "node\uFFFD", "vendor_id": "GenuineIntel"}, 1)
 	})
 }
+
+func TestPowerCollectorDeduplicatesSanitizedProcessLabels(t *testing.T) {
+	pkgZone := device.NewMockRaplZone("package", 0, "/sys/pkg", 1000*device.Joule)
+	dramZone := device.NewMockRaplZone("dram", 1, "/sys/dram", 1000*device.Joule)
+
+	t.Run("reused PID running wins over terminated", func(t *testing.T) {
+		snapshot := monitor.NewSnapshot()
+		snapshot.Processes["4001"] = &monitor.Process{
+			PID:          4001,
+			StartTime:    200,
+			Comm:         "worker\xfe",
+			Exe:          "/bin/worker",
+			Type:         resource.RegularProcess,
+			CPUTotalTime: 7,
+			Zones:        monitor.ZoneUsageMap{pkgZone: {EnergyTotal: 30 * device.Joule, Power: 6 * device.Watt}},
+		}
+		snapshot.TerminatedProcesses["4001:100"] = &monitor.Process{
+			PID:          4001,
+			StartTime:    100,
+			Comm:         "worker\xff",
+			Exe:          "/bin/worker",
+			Type:         resource.RegularProcess,
+			CPUTotalTime: 20,
+			Zones:        monitor.ZoneUsageMap{pkgZone: {EnergyTotal: 15 * device.Joule, Power: 2 * device.Watt}},
+		}
+
+		mockMonitor := NewMockPowerMonitor()
+		mockMonitor.On("Snapshot").Return(snapshot, nil)
+		logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+		col := NewPowerCollector(mockMonitor, "test-node", logger, config.MetricsLevelProcess)
+		registry := prometheus.NewPedanticRegistry()
+		require.NoError(t, registry.Register(col))
+		mockMonitor.TriggerUpdate()
+		require.Eventually(t, col.isReady, time.Second, time.Millisecond)
+
+		scrapeSanitizedRegistry(t, registry)
+		assertMetricLabelValues(t, registry, "kepler_process_cpu_seconds_total",
+			map[string]string{"pid": "4001", "comm": "worker\uFFFD", "exe": "/bin/worker"}, 7)
+		assertMetricLabelValues(t, registry, "kepler_process_cpu_joules_total",
+			map[string]string{"pid": "4001", "comm": "worker\uFFFD", "state": "running", "zone": "package"}, 30)
+		assertMetricLabelValues(t, registry, "kepler_process_cpu_joules_total",
+			map[string]string{"pid": "4001", "comm": "worker\uFFFD", "state": "terminated", "zone": "package"}, 15)
+		mockMonitor.AssertExpectations(t)
+	})
+
+	t.Run("reused PID merges colliding terminated lifetimes", func(t *testing.T) {
+		older := &monitor.Process{
+			PID:            4001,
+			StartTime:      100,
+			Comm:           "worker\xff",
+			Exe:            "/bin/worker",
+			Type:           resource.RegularProcess,
+			CPUTotalTime:   20,
+			GPUPower:       5,
+			GPUEnergyTotal: 10 * device.Joule,
+			Zones: monitor.ZoneUsageMap{
+				pkgZone:  {EnergyTotal: 15 * device.Joule, Power: 2 * device.Watt},
+				dramZone: {EnergyTotal: 4 * device.Joule, Power: 1 * device.Watt},
+			},
+		}
+		newer := &monitor.Process{
+			PID:            4001,
+			StartTime:      200,
+			Comm:           "worker\xfe",
+			Exe:            "/bin/worker",
+			Type:           resource.RegularProcess,
+			CPUTotalTime:   7,
+			GPUPower:       3,
+			GPUEnergyTotal: 25 * device.Joule,
+			Zones: monitor.ZoneUsageMap{
+				pkgZone: {EnergyTotal: 30 * device.Joule, Power: 6 * device.Watt},
+			},
+		}
+		snapshot := monitor.NewSnapshot()
+		snapshot.TerminatedProcesses["4001:100"] = older
+		snapshot.TerminatedProcesses["4001:200"] = newer
+		before := snapshot.Clone()
+
+		mockMonitor := NewMockPowerMonitor()
+		mockMonitor.On("Snapshot").Return(snapshot, nil)
+		logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+		col := NewPowerCollector(mockMonitor, "test-node", logger, config.MetricsLevelProcess)
+		registry := prometheus.NewPedanticRegistry()
+		require.NoError(t, registry.Register(col))
+		mockMonitor.TriggerUpdate()
+		require.Eventually(t, col.isReady, time.Second, time.Millisecond)
+
+		scrapeSanitizedRegistry(t, registry)
+		assertMetricLabelValues(t, registry, "kepler_process_cpu_seconds_total",
+			map[string]string{"pid": "4001", "comm": "worker\uFFFD", "exe": "/bin/worker"}, 7)
+		assertMetricLabelValues(t, registry, "kepler_process_cpu_joules_total",
+			map[string]string{"pid": "4001", "comm": "worker\uFFFD", "state": "terminated", "zone": "package"}, 45)
+		assertMetricLabelValues(t, registry, "kepler_process_cpu_watts",
+			map[string]string{"pid": "4001", "comm": "worker\uFFFD", "state": "terminated", "zone": "package"}, 6)
+		assertMetricLabelValues(t, registry, "kepler_process_cpu_joules_total",
+			map[string]string{"pid": "4001", "comm": "worker\uFFFD", "state": "terminated", "zone": "dram"}, 4)
+		assertMetricLabelValues(t, registry, "kepler_process_gpu_joules_total",
+			map[string]string{"pid": "4001", "comm": "worker\uFFFD", "state": "terminated"}, 35)
+		assertMetricLabelValues(t, registry, "kepler_process_gpu_watts",
+			map[string]string{"pid": "4001", "comm": "worker\uFFFD", "state": "terminated"}, 3)
+		assert.Equal(t, before, snapshot)
+		mockMonitor.AssertExpectations(t)
+	})
+
+	t.Run("reused PID with distinct sanitized labels stays separate", func(t *testing.T) {
+		snapshot := monitor.NewSnapshot()
+		snapshot.Processes["4001"] = &monitor.Process{
+			PID:          4001,
+			StartTime:    200,
+			Comm:         "worker\xfe",
+			Exe:          "/bin/worker",
+			Type:         resource.RegularProcess,
+			CPUTotalTime: 7,
+			Zones:        monitor.ZoneUsageMap{pkgZone: {EnergyTotal: 30 * device.Joule, Power: 6 * device.Watt}},
+		}
+		snapshot.TerminatedProcesses["4001:100"] = &monitor.Process{
+			PID:          4001,
+			StartTime:    100,
+			Comm:         "other\xff",
+			Exe:          "/bin/other",
+			Type:         resource.RegularProcess,
+			CPUTotalTime: 11,
+			Zones:        monitor.ZoneUsageMap{pkgZone: {EnergyTotal: 12 * device.Joule, Power: 2 * device.Watt}},
+		}
+		snapshot.TerminatedProcesses["4002:100"] = &monitor.Process{
+			PID:          4002,
+			StartTime:    100,
+			Comm:         "worker\xff",
+			Exe:          "/bin/worker",
+			Type:         resource.RegularProcess,
+			CPUTotalTime: 13,
+			Zones:        monitor.ZoneUsageMap{pkgZone: {EnergyTotal: 18 * device.Joule, Power: 3 * device.Watt}},
+		}
+
+		mockMonitor := NewMockPowerMonitor()
+		mockMonitor.On("Snapshot").Return(snapshot, nil)
+		logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+		col := NewPowerCollector(mockMonitor, "test-node", logger, config.MetricsLevelProcess)
+		registry := prometheus.NewPedanticRegistry()
+		require.NoError(t, registry.Register(col))
+		mockMonitor.TriggerUpdate()
+		require.Eventually(t, col.isReady, time.Second, time.Millisecond)
+
+		scrapeSanitizedRegistry(t, registry)
+		assertMetricLabelValues(t, registry, "kepler_process_cpu_seconds_total",
+			map[string]string{"pid": "4001", "comm": "worker\uFFFD", "exe": "/bin/worker"}, 7)
+		assertMetricLabelValues(t, registry, "kepler_process_cpu_seconds_total",
+			map[string]string{"pid": "4001", "comm": "other\uFFFD", "exe": "/bin/other"}, 11)
+		assertMetricLabelValues(t, registry, "kepler_process_cpu_seconds_total",
+			map[string]string{"pid": "4002", "comm": "worker\uFFFD", "exe": "/bin/worker"}, 13)
+		assertMetricLabelValues(t, registry, "kepler_process_cpu_joules_total",
+			map[string]string{"pid": "4001", "comm": "other\uFFFD", "state": "terminated", "zone": "package"}, 12)
+		assertMetricLabelValues(t, registry, "kepler_process_cpu_joules_total",
+			map[string]string{"pid": "4002", "comm": "worker\uFFFD", "state": "terminated", "zone": "package"}, 18)
+		mockMonitor.AssertExpectations(t)
+	})
+}
+
+func TestMergeProcessUsageOrderIndependent(t *testing.T) {
+	pkgZone := device.NewMockRaplZone("package", 0, "/sys/pkg", 1000*device.Joule)
+	older := &monitor.Process{
+		PID:            4001,
+		StartTime:      100,
+		Comm:           "worker\xff",
+		CPUTotalTime:   20,
+		GPUPower:       5,
+		GPUEnergyTotal: 10 * device.Joule,
+		Zones:          monitor.ZoneUsageMap{pkgZone: {EnergyTotal: 15 * device.Joule, Power: 2 * device.Watt}},
+	}
+	newer := &monitor.Process{
+		PID:            4001,
+		StartTime:      200,
+		Comm:           "worker\xfe",
+		CPUTotalTime:   7,
+		GPUPower:       3,
+		GPUEnergyTotal: 25 * device.Joule,
+		Zones:          monitor.ZoneUsageMap{pkgZone: {EnergyTotal: 30 * device.Joule, Power: 6 * device.Watt}},
+	}
+	olderCopy := older.Clone()
+	newerCopy := newer.Clone()
+
+	for _, pair := range [][2]*monitor.Process{{older, newer}, {newer, older}} {
+		merged := mergeProcessUsage(pair[0], pair[1])
+		assert.Equal(t, uint64(200), merged.StartTime)
+		assert.Equal(t, float64(7), merged.CPUTotalTime)
+		assert.Equal(t, float64(3), merged.GPUPower)
+		assert.Equal(t, 35*device.Joule, merged.GPUEnergyTotal)
+		assert.Equal(t, 45*device.Joule, merged.Zones[pkgZone].EnergyTotal)
+		assert.Equal(t, 6*device.Watt, merged.Zones[pkgZone].Power)
+		assert.Equal(t, olderCopy, older)
+		assert.Equal(t, newerCopy, newer)
+	}
+}
