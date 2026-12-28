@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/sustainable-computing-io/kepler/test/common"
 )
 
 // powerTolerance is the acceptable tolerance for power comparisons (5%)
@@ -74,6 +75,14 @@ func TestProcessPowerSumsToNodeActive(t *testing.T) {
 
 	snapshot, err := scraper.TakeSnapshot()
 	require.NoError(t, err, "Failed to take metrics snapshot")
+
+	assertProcessPowerSumsToNodeActive(t, snapshot)
+}
+
+// assertProcessPowerSumsToNodeActive checks, for each zone, that the power of
+// the running processes adds up to the node's active power.
+func assertProcessPowerSumsToNodeActive(t *testing.T, snapshot *common.MetricsSnapshot) {
+	t.Helper()
 
 	nodeActiveWatts := snapshot.GetAllWithName("kepler_node_cpu_active_watts")
 	require.NotEmpty(t, nodeActiveWatts, "Should have node active watts metrics")

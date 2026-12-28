@@ -68,7 +68,7 @@ expect_summary() {
 		echo "$out"
 	fi
 }
-printf '%s\n' '=== RUN   TestGPUNodeMetricsPresent' '--- PASS: TestGPUNodeMetricsPresent (2.98s)' \
+printf '%s\n' '=== RUN   TestGPURealHardware' '--- PASS: TestGPURealHardware (2.98s)' \
 	'=== RUN   TestGPUIdle' '--- FAIL: TestGPUIdle (1.00s)' 'FAIL' >"${work}/gpu-e2e.log"
 expect_summary "passed" success "${work}/gpu-e2e.log" "## ✅ GPU e2e passed"
 expect_summary "failed" failure "${work}/gpu-e2e.log" "## ❌ GPU e2e failed"

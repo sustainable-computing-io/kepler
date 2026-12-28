@@ -19,6 +19,13 @@ func TestPowerReadingCloneNil(t *testing.T) {
 	assert.Nil(t, result)
 }
 
+func TestPowerReadingCloneEmpty(t *testing.T) {
+	original := &PowerReading{Timestamp: time.Now(), Chassis: []Chassis{}}
+	cloned := original.Clone()
+	assert.Equal(t, original, cloned)
+	assert.NotSame(t, original, cloned)
+}
+
 func TestPowerReadingCloneSuccess(t *testing.T) {
 	timestamp := time.Now()
 	original := &PowerReading{
@@ -72,25 +79,4 @@ func TestPowerReadingCloneSuccess(t *testing.T) {
 
 	assert.Equal(t, 100.5*device.Watt, cloned.Chassis[0].Readings[0].Power)
 	assert.Equal(t, "PS1", cloned.Chassis[0].Readings[0].SourceID)
-}
-
-func TestPowerReadingCloneEmpty(t *testing.T) {
-	timestamp := time.Now()
-	original := &PowerReading{
-		Timestamp: timestamp,
-		Chassis:   []Chassis{}, // empty slice
-	}
-
-	cloned := original.Clone()
-
-	// Verify cloned is not nil and is a different instance
-	assert.NotNil(t, cloned)
-	assert.NotSame(t, original, cloned)
-
-	// Verify timestamp is copied correctly
-	assert.Equal(t, timestamp, cloned.Timestamp)
-
-	// Verify empty chassis slice is handled correctly
-	assert.NotNil(t, cloned.Chassis)
-	assert.Len(t, cloned.Chassis, 0)
 }

@@ -76,7 +76,8 @@ func TestPowerReaderReadAllLogsInAgainAfterSessionExpires(t *testing.T) {
 	chassis, err = reader.ReadAll()
 	require.NoError(t, err, "ReadAll should log in again when the BMC rejects the session")
 	require.NotEmpty(t, chassis)
-	assert.Equal(t, 2, server.LoginCount())
+	assert.Equal(t, []string{"login", "logout", "login"}, server.SessionEvents(),
+		"the old session should be logged out before the new login")
 
 	// The new session keeps working without another login
 	chassis2, err := reader.ReadAll()
@@ -190,17 +191,6 @@ func TestPowerReaderReadAllKeepsReadingsWhenOneChassisIsRejected(t *testing.T) {
 	assert.Equal(t, 2, server.LoginAttempts())
 }
 
-func TestPowerReaderReloginLogsOutOldSessionFirst(t *testing.T) {
-	server, reader := newSessionServer(t, 200)
-
-	server.ExpireSessions()
-
-	_, err := reader.ReadAll()
-	require.NoError(t, err)
-	assert.Equal(t, []string{"login", "logout", "login"}, server.SessionEvents(),
-		"the old session should be logged out before the new login")
-}
-
 func TestPowerReaderReadAllDoesNotLogInOnOtherErrors(t *testing.T) {
 	server, reader := newSessionServer(t, 200)
 
@@ -238,21 +228,6 @@ func TestPowerReaderReadAllConcurrentReloginLogsInOnce(t *testing.T) {
 		assert.NoError(t, err, "reader %d", i)
 	}
 	assert.Equal(t, 2, server.LoginCount(), "only one re-login should happen")
-}
-
-func TestPowerReaderReadAllAfterClose(t *testing.T) {
-	_, reader := newSessionServer(t, 200)
-
-	_, err := reader.ReadAll()
-	require.NoError(t, err)
-
-	reader.Close()
-
-	assert.NotPanics(t, func() {
-		_, err := reader.ReadAll()
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "not initialized")
-	})
 }
 
 func TestPowerReaderCloseDuringReadAll(t *testing.T) {

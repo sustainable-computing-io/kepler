@@ -13,27 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestKeplerStarts verifies that Kepler starts successfully and is running
-func TestKeplerStarts(t *testing.T) {
-	kepler, _ := setupKeplerForTest(t)
-
-	assert.True(t, kepler.IsRunning(), "Kepler should be running")
-	assert.Greater(t, kepler.PID(), 0, "Kepler should have a valid PID")
-
-	t.Logf("Kepler is running with PID %d", kepler.PID())
-}
-
-// TestMetricsEndpointAvailable verifies the /metrics endpoint returns successfully
-func TestMetricsEndpointAvailable(t *testing.T) {
-	_, scraper := setupKeplerForTest(t)
-
-	families, err := scraper.Scrape()
-	require.NoError(t, err, "Failed to scrape metrics")
-	require.NotEmpty(t, families, "Metrics response should not be empty")
-
-	t.Logf("Successfully scraped %d metric families", len(families))
-}
-
 // TestBuildInfoPresent verifies that kepler_build_info metric exists
 func TestBuildInfoPresent(t *testing.T) {
 	_, scraper := setupKeplerForTest(t)

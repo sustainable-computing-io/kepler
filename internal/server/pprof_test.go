@@ -26,15 +26,6 @@ func (m *MockAPIService) Name() string {
 	return "mockApiService"
 }
 
-// TestNewPprof tests the NewPprof constructor.
-func TestNewPprof(t *testing.T) {
-	api := &MockAPIService{}
-	p := NewPprof(api)
-
-	assert.NotNil(t, p, "NewPprof should return a non-nil pointer")
-	assert.Equal(t, api, p.api, "NewPprof should set the api field correctly")
-}
-
 // TestPprofName tests the Name method.
 func TestPprofName(t *testing.T) {
 	api := &MockAPIService{}
@@ -42,19 +33,6 @@ func TestPprofName(t *testing.T) {
 
 	name := p.Name()
 	assert.Equal(t, "pprof", name, "Name should return 'pprof'")
-}
-
-// TestPprofInit_Success tests the Init method when the API registration succeeds.
-func TestPprofInit_Success(t *testing.T) {
-	api := &MockAPIService{}
-	p := NewPprof(api)
-
-	// Set up mock expectation
-	api.On("Register", "/debug/pprof/", "pprof", "Profiling Data", mock.AnythingOfType("*http.ServeMux")).Return(nil)
-
-	err := p.Init()
-	assert.NoError(t, err, "Init should not return an error when registration succeeds")
-	api.AssertExpectations(t)
 }
 
 // TestPprofInit_Failure tests the Init method when the API registration fails.

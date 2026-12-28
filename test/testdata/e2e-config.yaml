@@ -9,7 +9,7 @@ monitor:
   interval: 3s
   staleness: 500ms
   maxTerminated: 100
-  minTerminatedEnergyThreshold: 1 # Low threshold to catch more processes in tests
+  minTerminatedEnergyThreshold: 0 # Keep short-lived workers even on low-power hosts
 host:
   procfs: /proc
   sysfs: /sys

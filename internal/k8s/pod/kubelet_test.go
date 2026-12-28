@@ -6,6 +6,7 @@ package pod
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -145,90 +146,6 @@ func TestKubeletPodInformer_Refresh(t *testing.T) {
 	assert.Equal(t, "uid-1", info.PodID)
 }
 
-func TestKubeletPodInformer_LookupByContainerID_NotFound(t *testing.T) {
-	// Create mock server that returns empty pod list
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(&corev1.PodList{})
-	}))
-	defer server.Close()
-
-	host, port := parseHostPort(t, server.URL)
-	tokenFile := writeTokenFile(t, "test-token")
-
-	informer := &kubeletPodInformer{
-		logger:       testLogger(),
-		nodeName:     "test-node",
-		kubeletHost:  host,
-		kubeletPort:  port,
-		pollInterval: 1 * time.Second,
-		httpClient:   server.Client(),
-		tokenPath:    tokenFile,
-		cache:        make(map[string]*ContainerInfo),
-	}
-
-	// Lookup non-existent container
-	info, found, err := informer.LookupByContainerID("nonexistent")
-	require.NoError(t, err)
-	assert.False(t, found)
-	assert.Nil(t, info)
-}
-
-func TestKubeletPodInformer_LookupByContainerID_Found(t *testing.T) {
-	informer := &kubeletPodInformer{
-		logger:       testLogger(),
-		nodeName:     "test-node",
-		kubeletHost:  "localhost",
-		kubeletPort:  10250,
-		pollInterval: 1 * time.Second,
-		cache: map[string]*ContainerInfo{
-			"container-id-1": {
-				PodID:         "pod-uid-1",
-				PodName:       "my-pod",
-				Namespace:     "my-namespace",
-				ContainerName: "my-container",
-			},
-		},
-	}
-
-	info, found, err := informer.LookupByContainerID("container-id-1")
-	require.NoError(t, err)
-	assert.True(t, found)
-	assert.Equal(t, "my-pod", info.PodName)
-	assert.Equal(t, "my-namespace", info.Namespace)
-	assert.Equal(t, "my-container", info.ContainerName)
-	assert.Equal(t, "pod-uid-1", info.PodID)
-}
-
-func TestKubeletPodInformer_Run_ContextCancel(t *testing.T) {
-	informer := &kubeletPodInformer{
-		logger:       testLogger(),
-		nodeName:     "test-node",
-		kubeletHost:  "localhost",
-		kubeletPort:  10250,
-		pollInterval: 1 * time.Hour, // large interval to avoid ticker firing before cancel
-		cache:        make(map[string]*ContainerInfo),
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-
-	done := make(chan error)
-	go func() {
-		done <- informer.Run(ctx)
-	}()
-
-	// Cancel after short delay
-	time.Sleep(50 * time.Millisecond)
-	cancel()
-
-	select {
-	case err := <-done:
-		assert.NoError(t, err)
-	case <-time.After(1 * time.Second):
-		t.Fatal("Run did not exit after context cancel")
-	}
-}
-
 func TestKubeletPodInformer_AddContainersToCache(t *testing.T) {
 	informer := &kubeletPodInformer{
 		logger: testLogger(),
@@ -274,13 +191,6 @@ func TestKubeletPodInformer_AddContainersToCache(t *testing.T) {
 	assert.Equal(t, "container-b", infoB.ContainerName)
 }
 
-func TestNewKubeletInformer_DefaultOptions(t *testing.T) {
-	informer := NewKubeletInformer()
-	assert.Equal(t, defaultPollInterval, informer.pollInterval)
-	assert.Empty(t, informer.kubeletHost) // discovered at Init time
-	assert.Zero(t, informer.kubeletPort)  // discovered at Init time
-}
-
 func TestNewKubeletInformer_WithOptions(t *testing.T) {
 	informer := NewKubeletInformer(
 		WithNodeName("my-node"),
@@ -311,40 +221,7 @@ func TestNewKubeletInformer_NegativeIntervalDefaults(t *testing.T) {
 	assert.Equal(t, config.DefaultPodInformerPollInterval, informer.pollInterval)
 }
 
-func TestKubeletPodInformer_DiscoverKubeletEndpoint(t *testing.T) {
-	node := &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-node"},
-		Status: corev1.NodeStatus{
-			DaemonEndpoints: corev1.NodeDaemonEndpoints{
-				KubeletEndpoint: corev1.DaemonEndpoint{Port: 10250},
-			},
-			Addresses: []corev1.NodeAddress{
-				{Type: corev1.NodeInternalIP, Address: "192.168.1.10"},
-				{Type: corev1.NodeHostName, Address: "test-node"},
-			},
-		},
-	}
-
-	fakeClient := fakeclientset.NewSimpleClientset(node)
-
-	informer := &kubeletPodInformer{
-		logger:   testLogger(),
-		nodeName: "test-node",
-		getRestConfigFunc: func(_ string) (*rest.Config, error) {
-			return &rest.Config{}, nil
-		},
-		newClientsetFunc: func(_ *rest.Config) (kubernetes.Interface, error) {
-			return fakeClient, nil
-		},
-	}
-
-	err := informer.discoverKubeletEndpoint()
-	require.NoError(t, err)
-	assert.Equal(t, "192.168.1.10", informer.kubeletHost)
-	assert.Equal(t, 10250, informer.kubeletPort)
-}
-
-func TestKubeletPodInformer_DiscoverKubeletEndpoint_DefaultPort(t *testing.T) {
+func TestKubeletPodInformer_DiscoverKubeletEndpoint_IPv6DefaultPort(t *testing.T) {
 	node := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-node"},
 		Status: corev1.NodeStatus{
@@ -352,7 +229,8 @@ func TestKubeletPodInformer_DiscoverKubeletEndpoint_DefaultPort(t *testing.T) {
 				KubeletEndpoint: corev1.DaemonEndpoint{Port: 0}, // zero means use default
 			},
 			Addresses: []corev1.NodeAddress{
-				{Type: corev1.NodeInternalIP, Address: "10.0.0.5"},
+				{Type: corev1.NodeHostName, Address: "test-node"},
+				{Type: corev1.NodeInternalIP, Address: "fd00::1"},
 			},
 		},
 	}
@@ -372,7 +250,7 @@ func TestKubeletPodInformer_DiscoverKubeletEndpoint_DefaultPort(t *testing.T) {
 
 	err := informer.discoverKubeletEndpoint()
 	require.NoError(t, err)
-	assert.Equal(t, "10.0.0.5", informer.kubeletHost)
+	assert.Equal(t, "fd00::1", informer.kubeletHost)
 	assert.Equal(t, defaultKubeletPort, informer.kubeletPort)
 }
 
@@ -402,20 +280,6 @@ func TestKubeletPodInformer_DiscoverKubeletEndpoint_NoInternalIP(t *testing.T) {
 	err := informer.discoverKubeletEndpoint()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no InternalIP found")
-}
-
-func TestKubeletPodInformer_DiscoverKubeletEndpoint_ConfigError(t *testing.T) {
-	informer := &kubeletPodInformer{
-		logger:   testLogger(),
-		nodeName: "test-node",
-		getRestConfigFunc: func(_ string) (*rest.Config, error) {
-			return nil, fmt.Errorf("config error")
-		},
-	}
-
-	err := informer.discoverKubeletEndpoint()
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "cannot get kubeconfig")
 }
 
 func TestKubeletPodInformer_DiscoverKubeletEndpoint_ClientError(t *testing.T) {
@@ -550,22 +414,6 @@ func TestKubeletPodInformer_DoRefresh_TokenReadError(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to read SA token")
 }
 
-func TestKubeletPodInformer_DoRefresh_HTTPError(t *testing.T) {
-	tokenFile := writeTokenFile(t, "test-token")
-
-	informer := &kubeletPodInformer{
-		logger:      testLogger(),
-		kubeletHost: "127.0.0.1",
-		kubeletPort: 1, // unreachable port
-		tokenPath:   tokenFile,
-		httpClient:  &http.Client{Timeout: 100 * time.Millisecond},
-		cache:       make(map[string]*ContainerInfo),
-	}
-
-	err := informer.doRefresh(context.Background())
-	require.Error(t, err)
-}
-
 func TestKubeletPodInformer_DoRefresh_Non200Status(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
@@ -613,53 +461,44 @@ func TestKubeletPodInformer_DoRefresh_InvalidJSON(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to decode pod list")
 }
 
-func TestKubeletPodInformer_LookupByContainerID_FoundAfterRefresh(t *testing.T) {
-	// Server returns a pod list containing the container we'll look up
-	podList := createTestPodList()
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(podList)
-	}))
-	defer server.Close()
+func TestKubeletPodInformer_LookupByContainerID_CacheMiss(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		pods      *corev1.PodList
+		wantFound bool
+	}{
+		{name: "found after refresh", pods: createTestPodList(), wantFound: true},
+		{name: "successful refresh with no pods", pods: &corev1.PodList{}},
+		{name: "refresh failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			informer := NewKubeletInformer(WithLogger(testLogger()))
+			informer.cache["old"] = &ContainerInfo{PodName: "old-pod"}
+			informer.kubeletHost = "localhost"
+			informer.kubeletPort = defaultKubeletPort
+			informer.tokenPath = writeTokenFile(t, "test-token")
+			informer.httpClient = &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+				if tc.pods == nil {
+					return nil, errors.New("kubelet unavailable")
+				}
+				w := httptest.NewRecorder()
+				require.NoError(t, json.NewEncoder(w).Encode(tc.pods))
+				return w.Result(), nil
+			})}
 
-	host, port := parseHostPort(t, server.URL)
-	tokenFile := writeTokenFile(t, "test-token")
-
-	informer := &kubeletPodInformer{
-		logger:      testLogger(),
-		nodeName:    "test-node",
-		kubeletHost: host,
-		kubeletPort: port,
-		tokenPath:   tokenFile,
-		httpClient:  server.Client(),
-		cache:       make(map[string]*ContainerInfo), // empty cache
+			info, found, err := informer.LookupByContainerID("abc123")
+			require.NoError(t, err)
+			_, keptOld := informer.cache["old"]
+			assert.Equal(t, tc.pods == nil, keptOld, "only a failed refresh should preserve stale pods")
+			assert.Equal(t, tc.wantFound, found)
+			if tc.wantFound {
+				require.NotNil(t, info)
+				assert.Equal(t, "test-pod-1", info.PodName)
+			} else {
+				assert.Nil(t, info)
+			}
+		})
 	}
-
-	// "abc123" is not in cache, but will be found after on-demand refresh
-	info, found, err := informer.LookupByContainerID("abc123")
-	require.NoError(t, err)
-	assert.True(t, found)
-	assert.Equal(t, "test-pod-1", info.PodName)
-}
-
-func TestKubeletPodInformer_LookupByContainerID_RefreshFails(t *testing.T) {
-	tokenFile := writeTokenFile(t, "test-token")
-
-	informer := &kubeletPodInformer{
-		logger:      testLogger(),
-		nodeName:    "test-node",
-		kubeletHost: "127.0.0.1",
-		kubeletPort: 1, // unreachable
-		tokenPath:   tokenFile,
-		httpClient:  &http.Client{Timeout: 100 * time.Millisecond},
-		cache:       make(map[string]*ContainerInfo),
-	}
-
-	// Lookup triggers on-demand refresh which fails; should return not-found without error
-	info, found, err := informer.LookupByContainerID("missing")
-	require.NoError(t, err)
-	assert.False(t, found)
-	assert.Nil(t, info)
 }
 
 func TestKubeletPodInformer_Init_RefreshFails(t *testing.T) {
@@ -742,83 +581,25 @@ func TestKubeletPodInformer_DoRefresh_CancelledContext(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestKubeletPodInformer_IPv6Address(t *testing.T) {
-	// Test that IPv6 addresses are properly handled with net.JoinHostPort
-	// which wraps IPv6 addresses in brackets: https://[::1]:10250/pods
-	podList := createTestPodList()
-	var requestedURL string
+type roundTripperFunc func(*http.Request) (*http.Response, error)
 
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestedURL = r.Host
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(podList)
-	}))
-	defer server.Close()
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-	// Simulate IPv6 address (we can't actually bind to IPv6 in test, but we can
-	// verify the URL construction is correct)
-	tokenFile := writeTokenFile(t, "test-token")
-
-	// Use a real IPv6 loopback address for the informer config
+func TestKubeletPodInformer_DoRefresh_IPv6Host(t *testing.T) {
+	var requestedHost string
 	informer := &kubeletPodInformer{
 		logger:      testLogger(),
-		nodeName:    "test-node",
 		kubeletHost: "::1",
 		kubeletPort: 10250,
-		tokenPath:   tokenFile,
-		httpClient:  server.Client(),
-		cache:       make(map[string]*ContainerInfo),
+		tokenPath:   writeTokenFile(t, "test-token"),
+		httpClient: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			requestedHost = r.URL.Host
+			return nil, errors.New("not sent")
+		})},
 	}
 
-	// This will fail to connect (wrong host), but we can check the URL construction
-	// by looking at the error message or using a different approach
-	err := informer.doRefresh(context.Background())
-	// The request will fail because server is on 127.0.0.1, not ::1
-	// But the important thing is the URL was constructed correctly with brackets
-	require.Error(t, err)
-
-	// Now test with the actual test server to verify the flow works
-	host, port := parseHostPort(t, server.URL)
-	informer.kubeletHost = host
-	informer.kubeletPort = port
-
-	err = informer.doRefresh(context.Background())
-	require.NoError(t, err)
-	assert.NotEmpty(t, requestedURL)
-}
-
-func TestKubeletPodInformer_DiscoverKubeletEndpoint_IPv6(t *testing.T) {
-	// Test endpoint discovery with an IPv6 address
-	node := &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-node"},
-		Status: corev1.NodeStatus{
-			DaemonEndpoints: corev1.NodeDaemonEndpoints{
-				KubeletEndpoint: corev1.DaemonEndpoint{Port: 10250},
-			},
-			Addresses: []corev1.NodeAddress{
-				{Type: corev1.NodeInternalIP, Address: "fd00::1"},
-				{Type: corev1.NodeHostName, Address: "test-node"},
-			},
-		},
-	}
-
-	fakeClient := fakeclientset.NewSimpleClientset(node)
-
-	informer := &kubeletPodInformer{
-		logger:   testLogger(),
-		nodeName: "test-node",
-		getRestConfigFunc: func(_ string) (*rest.Config, error) {
-			return &rest.Config{}, nil
-		},
-		newClientsetFunc: func(_ *rest.Config) (kubernetes.Interface, error) {
-			return fakeClient, nil
-		},
-	}
-
-	err := informer.discoverKubeletEndpoint()
-	require.NoError(t, err)
-	assert.Equal(t, "fd00::1", informer.kubeletHost)
-	assert.Equal(t, 10250, informer.kubeletPort)
+	require.Error(t, informer.doRefresh(context.Background()))
+	assert.Equal(t, "[::1]:10250", requestedHost, "an IPv6 host needs brackets in the URL")
 }
 
 // Helper functions

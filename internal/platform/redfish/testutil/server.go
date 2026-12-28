@@ -68,7 +68,6 @@ type Server struct {
 
 	mutex         sync.RWMutex
 	sessions      map[string]time.Time // Track active sessions
-	calledAPIs    []string             // Track which API endpoints were called
 	apiCallCounts map[string]int       // Count calls to each API endpoint
 	sessionSeq    int                  // Makes session IDs unique
 	loginCount    int                  // Number of sessions created
@@ -95,7 +94,6 @@ func NewServer(config ServerConfig) *Server {
 	s := &Server{
 		config:        config,
 		sessions:      make(map[string]time.Time),
-		calledAPIs:    make([]string, 0),
 		apiCallCounts: make(map[string]int),
 	}
 
@@ -141,29 +139,11 @@ func (s *Server) SetError(errorType ErrorType) {
 	s.config.ForceError = errorType
 }
 
-// CalledAPIs returns a list of API endpoints that were called
-func (s *Server) CalledAPIs() []string {
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
-	// Return a copy to avoid race conditions
-	called := make([]string, len(s.calledAPIs))
-	copy(called, s.calledAPIs)
-	return called
-}
-
 // APICallCount returns the number of times a specific API endpoint was called
 func (s *Server) APICallCount(endpoint string) int {
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	return s.apiCallCounts[endpoint]
-}
-
-// ResetAPITracking clears the API call tracking
-func (s *Server) ResetAPITracking() {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	s.calledAPIs = make([]string, 0)
-	s.apiCallCounts = make(map[string]int)
 }
 
 // ExpireSessions drops every active session, like a BMC reset or a session
@@ -222,7 +202,6 @@ func (s *Server) hasValidSession(r *http.Request) bool {
 func (s *Server) trackAPICall(endpoint string) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	s.calledAPIs = append(s.calledAPIs, endpoint)
 	s.apiCallCounts[endpoint]++
 }
 

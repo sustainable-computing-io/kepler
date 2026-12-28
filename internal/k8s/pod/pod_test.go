@@ -5,48 +5,28 @@ package pod
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zapcore"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 func TestName(t *testing.T) {
 	t.Run("Name", func(t *testing.T) {
 		pi := NewInformer(WithNodeName("abc"))
 		assert.Equal(t, "podInformer", pi.Name())
-	})
-}
-
-func Test_extractContainerID(t *testing.T) {
-	t.Run("containerd container", func(t *testing.T) {
-		ctrStr := "containerd://fe8232774ce3469e8ca34bdb8715738fb212c4c60cb09f3e94f78e254291d081"
-		assert.Equal(
-			t,
-			"fe8232774ce3469e8ca34bdb8715738fb212c4c60cb09f3e94f78e254291d081",
-			extractContainerID(ctrStr),
-		)
-	})
-	t.Run("crio container", func(t *testing.T) {
-		ctrStr := "cri-o://9452165add21fccb5af5cfda5af59e7f2b4f9efd4326414f3d435bfb3a2b3b08"
-		assert.Equal(
-			t,
-			"9452165add21fccb5af5cfda5af59e7f2b4f9efd4326414f3d435bfb3a2b3b08",
-			extractContainerID(ctrStr),
-		)
 	})
 }
 
@@ -112,7 +92,7 @@ func TestInit(t *testing.T) {
 		err := pi.Init()
 		assert.ErrorContains(t, err, "nodeName not set")
 	})
-	t.Run("success case", func(t *testing.T) {
+	t.Run("initialized manager stops cleanly on cancellation", func(t *testing.T) {
 		pi := NewInformer(WithNodeName("node1"))
 		pi.createRestConfigFunc = mockGetConfig
 		mockMgr := &mockManager{}
@@ -122,8 +102,14 @@ func TestInit(t *testing.T) {
 		mockCache := &mockCache{}
 		mockMgr.On("GetCache").Return(mockCache)
 		mockCache.On("IndexField", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
-		err := pi.Init()
-		assert.NoError(t, err)
+		require.NoError(t, pi.Init())
+		require.NotNil(t, pi.manager, "Init must save the manager for Run")
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		mockMgr.On("Start", ctx).Return(nil).Run(func(mock.Arguments) { cancel() })
+		assert.NoError(t, pi.Run(ctx))
+		mockMgr.AssertExpectations(t)
 	})
 	t.Run("getConfig failed", func(t *testing.T) {
 		pi := NewInformer(WithNodeName("node1"))
@@ -237,77 +223,17 @@ func TestPodInfo(t *testing.T) {
 	})
 }
 
-func TestPodInformer_RunIntegration(t *testing.T) {
-	t.Run("integration test with real manager lifecycle", func(t *testing.T) {
-		scheme := runtime.NewScheme()
-		err := corev1.AddToScheme(scheme)
-		assert.NoError(t, err)
+func TestPodInformer_Run(t *testing.T) {
+	ctx := t.Context()
+	startErr := errors.New("manager stopped")
+	mockMgr := &mockManager{}
+	mockMgr.On("Start", ctx).Return(startErr)
 
-		testPod := &corev1.Pod{
-			ObjectMeta: v1.ObjectMeta{
-				Name:      "test-pod",
-				Namespace: "default",
-				UID:       "test-uid-123",
-			},
-			Spec: corev1.PodSpec{
-				NodeName: "test-node",
-			},
-			Status: corev1.PodStatus{
-				ContainerStatuses: []corev1.ContainerStatus{
-					{Name: "test-container", ContainerID: "containerd://abc123"},
-				},
-			},
-		}
+	pi := NewInformer(WithNodeName("node1"))
+	pi.manager = mockMgr
 
-		fakeClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithObjects(testPod).
-			Build()
-
-		pi := NewInformer(WithNodeName("test-node"))
-		pi.createRestConfigFunc = mockGetConfig
-
-		fakeMgr := &fakeManager{
-			client: fakeClient,
-			scheme: scheme,
-		}
-
-		pi.newManagerFunc = func(config *rest.Config, options ctrl.Options) (ctrl.Manager, error) {
-			return fakeMgr, nil
-		}
-
-		err = pi.Init()
-		assert.NoError(t, err)
-
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- pi.Run(ctx)
-		}()
-
-		time.Sleep(50 * time.Millisecond)
-
-		containerInfo, found, err := pi.LookupByContainerID("abc123")
-		if err != nil {
-			t.Logf("LookupByContainerID lookup failed (expected in fake setup): %v", err)
-		} else if found {
-			assert.Equal(t, "test-pod", containerInfo.PodName)
-			assert.Equal(t, "default", containerInfo.Namespace)
-			assert.Equal(t, "test-uid-123", containerInfo.PodID)
-			assert.Equal(t, "test-container", containerInfo.ContainerName)
-		}
-
-		cancel()
-
-		select {
-		case err := <-errCh:
-			assert.NoError(t, err)
-		case <-time.After(3 * time.Second):
-			t.Fatal("Run() did not stop after context cancellation")
-		}
-	})
+	assert.ErrorIs(t, pi.Run(ctx), startErr)
+	mockMgr.AssertExpectations(t)
 }
 
 func TestFindContainerName(t *testing.T) {

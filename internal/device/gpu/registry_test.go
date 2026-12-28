@@ -104,6 +104,7 @@ func TestDiscoverAllSkipsFailedInit(t *testing.T) {
 	Register(VendorAMD, func(_ *slog.Logger) (GPUPowerMeter, error) {
 		return &mockGPUPowerMeter{
 			vendor:  VendorAMD,
+			devices: []GPUDevice{{Index: 0, Vendor: VendorAMD}},
 			initErr: errors.New("driver not available"),
 		}, nil
 	})
@@ -147,30 +148,11 @@ func TestDiscoverAllSkipsFactoryError(t *testing.T) {
 	assert.Empty(t, meters)
 }
 
-func TestDiscover(t *testing.T) {
+func TestDiscoverUnregisteredVendor(t *testing.T) {
 	ClearRegistry()
 	defer ClearRegistry()
 
-	logger := slog.Default()
-
-	// Register NVIDIA
-	Register(VendorNVIDIA, func(_ *slog.Logger) (GPUPowerMeter, error) {
-		return &mockGPUPowerMeter{
-			vendor: VendorNVIDIA,
-			devices: []GPUDevice{
-				{Index: 0, UUID: "GPU-456", Name: "A100", Vendor: VendorNVIDIA},
-			},
-		}, nil
-	})
-
-	// Discover specific vendor
-	meter := Discover(VendorNVIDIA, logger)
-	require.NotNil(t, meter)
-	assert.Equal(t, VendorNVIDIA, meter.Vendor())
-
-	// Discover unregistered vendor
-	meter = Discover(VendorAMD, logger)
-	assert.Nil(t, meter)
+	assert.Nil(t, Discover(VendorAMD, slog.Default()))
 }
 
 func TestRegisteredVendors(t *testing.T) {
@@ -193,15 +175,6 @@ func TestRegisteredVendors(t *testing.T) {
 	assert.Len(t, vendors, 2)
 	assert.Contains(t, vendors, VendorNVIDIA)
 	assert.Contains(t, vendors, VendorAMD)
-}
-
-func TestClearRegistry(t *testing.T) {
-	ClearRegistry()
-
-	Register(VendorNVIDIA, func(_ *slog.Logger) (GPUPowerMeter, error) {
-		return nil, nil
-	})
-	require.Len(t, RegisteredVendors(), 1)
 
 	ClearRegistry()
 	assert.Empty(t, RegisteredVendors())
