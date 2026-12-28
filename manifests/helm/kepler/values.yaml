@@ -200,10 +200,10 @@ config:
       # -- Extra Go runtime collectors to expose
       debugCollectors:
         - go
-      # -- Metric levels to export
+      # -- Metric levels to export: node, process, container, vm, pod.
+      # `process` is off by default, because it creates new series for every process.
       metricsLevel:
         - node
-        - process
         - container
         - vm
         - pod
