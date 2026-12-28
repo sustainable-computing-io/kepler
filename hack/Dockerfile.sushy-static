@@ -1,7 +1,7 @@
 # Dockerfile for sushy-static with built-in mockups for Kepler Redfish testing
 # This image extends the official sushy-tools image with Kepler's mockup data
 
-FROM quay.io/metal3-io/sushy-tools:latest
+FROM quay.io/metal3-io/sushy-tools:latest@sha256:35bb3ed2dda8f47c1cd98af936cf1c129e5e19b8eb87f2ff4b2c027ecec934f4
 
 # Set environment variables
 ENV MOCKUPS_DIR=/mockups
