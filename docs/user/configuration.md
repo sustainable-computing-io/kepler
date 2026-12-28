@@ -241,7 +241,7 @@ Configure these in the Helm chart through its [values](../../manifests/helm/kepl
 
 - **interval**: The monitor's refresh interval. All processes with a lifetime less than this interval will be ignored. Setting to 0s disables monitor refreshes. The Helm chart sets it to `30s`.
 
-- **staleness**: Duration after which data computed by the monitor is considered stale and recomputed when requested again (default: 500ms). Especially useful when multiple Prometheus instances are scraping Kepler, ensuring they receive the same data within the staleness window. Should be shorter than the monitor interval.
+- **staleness**: Duration after which data computed by the monitor is considered stale and recomputed when requested again (default: 500ms). Especially useful when multiple Prometheus instances are scraping Kepler, ensuring they receive the same data within the staleness window. Should be shorter than the monitor interval. It also limits how often Kepler asks the kubelet for containers that it doesn't know: once within this time. With `0s` it asks for each of them.
 
 - **maxTerminated**: Maximum number of terminated workloads (processes, containers, VMs, pods) to keep in memory until the data is exported. This prevents unbounded memory growth in high-churn environments. Set 0 to disable. When the limit is reached, workloads with the lowest cumulative energy are removed first. Cumulative energy is the energy in the primary energy zone plus the GPU energy attributed to the workload (VMs have no GPU energy, so only the primary zone counts for them).
 

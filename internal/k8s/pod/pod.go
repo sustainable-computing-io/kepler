@@ -64,6 +64,7 @@ type (
 		kubeConfigPath string
 		nodeName       string
 		pollInterval   time.Duration
+		staleness      time.Duration
 	}
 
 	OptFn func(*Option)
@@ -98,6 +99,14 @@ func WithNodeName(nodeName string) OptFn {
 func WithPollInterval(d time.Duration) OptFn {
 	return func(o *Option) {
 		o.pollInterval = d
+	}
+}
+
+// WithStaleness takes the staleness of the monitor. Within this time after a request for an
+// unknown container the informer sends no other one. With 0 there is no limit.
+func WithStaleness(d time.Duration) OptFn {
+	return func(o *Option) {
+		o.staleness = d
 	}
 }
 
