@@ -1,5 +1,5 @@
 # Build the binary
-FROM --platform=$BUILDPLATFORM golang:1.27 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS builder
 
 # Build arguments for binary
 ARG VERSION
@@ -38,7 +38,7 @@ RUN CROSS_CC=""; \
       GIT_COMMIT=${GIT_COMMIT} \
       GIT_BRANCH=${GIT_BRANCH}
 
-FROM quay.io/fedora/fedora-minimal:latest
+FROM quay.io/fedora/fedora-minimal:latest@sha256:f71556890074708e3ace907b52d4ce4735a7c2fe21d8b20b68b26e8cfb867966
 
 # Build arguments for labels
 ARG VERSION
