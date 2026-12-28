@@ -78,6 +78,11 @@ kube: # kubernetes related config
     mode: apiserver        # Compose runs kepler outside the cluster, where the kubelet mode has no service account token
     pollInterval: 15s      # Poll interval for kubelet mode (default: 15s)
 
+container: # settings for containers outside Kubernetes pods
+  runtime:
+    enabled: false # look up container_name through a Docker-compatible API (default: false)
+    endpoint: unix:///var/run/docker.sock # unix socket of the Docker or Podman API
+
 # WARN DO NOT ENABLE THIS IN PRODUCTION - for development / testing only
 dev:
   fake-cpu-meter:
