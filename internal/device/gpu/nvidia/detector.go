@@ -92,17 +92,20 @@ func (d *sharingModeDetector) DetectMode(deviceIndex int) (gpu.SharingMode, erro
 
 // DetectAllModes returns the sharing mode for all discovered GPU devices
 func (d *sharingModeDetector) DetectAllModes() (map[int]gpu.SharingMode, error) {
-	modes := make(map[int]gpu.SharingMode)
+	devices, err := d.nvml.DiscoverDevices()
+	if err != nil {
+		return nil, err
+	}
 
-	deviceCount := d.nvml.DeviceCount()
-	for i := range deviceCount {
-		mode, err := d.DetectMode(i)
+	modes := make(map[int]gpu.SharingMode, len(devices))
+	for _, dev := range devices {
+		mode, err := d.DetectMode(dev.Index)
 		if err != nil {
 			d.logger.Warn("failed to detect mode for device",
-				"device", i, "error", err)
+				"device", dev.Index, "error", err)
 			mode = gpu.SharingModeUnknown
 		}
-		modes[i] = mode
+		modes[dev.Index] = mode
 	}
 
 	d.cachedModes = modes

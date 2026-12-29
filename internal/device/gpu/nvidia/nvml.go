@@ -185,7 +185,7 @@ func (n *nvmlBackend) DeviceCount() int {
 	return len(n.devices)
 }
 
-// GetDevice returns an NVMLDevice for the given index
+// GetDevice returns an NVMLDevice for the given NVML device index
 func (n *nvmlBackend) GetDevice(index int) (NVMLDevice, error) {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
@@ -194,11 +194,13 @@ func (n *nvmlBackend) GetDevice(index int) (NVMLDevice, error) {
 		return nil, gpu.ErrGPUNotInitialized{}
 	}
 
-	if index < 0 || index >= len(n.devices) {
-		return nil, gpu.ErrGPUNotFound{DeviceIndex: index}
+	for i := range n.devices {
+		if n.devices[i].index == index {
+			return &n.devices[i], nil
+		}
 	}
 
-	return &n.devices[index], nil
+	return nil, gpu.ErrGPUNotFound{DeviceIndex: index}
 }
 
 // DiscoverDevices returns GPU device information for all discovered devices

@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/sustainable-computing-io/kepler/internal/device"
+	"github.com/sustainable-computing-io/kepler/internal/device/gpu"
 )
 
 // mockNvmlLib is a mock implementation of nvmlLib for testing
@@ -452,6 +453,54 @@ func TestNVMLBackend_GetDevice(t *testing.T) {
 		dev, err := backend.GetDevice(0)
 		assert.NoError(t, err)
 		assert.Equal(t, "GPU-123", dev.UUID())
+	})
+
+	t.Run("looks up by NVML index when earlier GPU handle failed at Init", func(t *testing.T) {
+		mockLib := new(mockNvmlLib)
+		mockHandle1 := new(mockDeviceHandle)
+		mockHandle2 := new(mockDeviceHandle)
+
+		mockLib.On("Init").Return(nvml.SUCCESS)
+		mockLib.On("DeviceGetCount").Return(3, nvml.SUCCESS)
+		mockLib.On("DeviceGetHandleByIndex", 0).Return(nil, nvml.ERROR_GPU_IS_LOST)
+		mockLib.On("ErrorString", nvml.ERROR_GPU_IS_LOST).Return("GPU is lost")
+		mockLib.On("DeviceGetHandleByIndex", 1).Return(mockHandle1, nvml.SUCCESS)
+		mockHandle1.On("GetUUID").Return("GPU-1", nvml.SUCCESS)
+		mockHandle1.On("GetName").Return("NVIDIA A100 #1", nvml.SUCCESS)
+		mockLib.On("DeviceGetHandleByIndex", 2).Return(mockHandle2, nvml.SUCCESS)
+		mockHandle2.On("GetUUID").Return("GPU-2", nvml.SUCCESS)
+		mockHandle2.On("GetName").Return("NVIDIA A100 #2", nvml.SUCCESS)
+
+		backend := newNVMLBackendWithLib(slog.Default(), mockLib)
+		err := backend.Init()
+		assert.NoError(t, err)
+		assert.Equal(t, 2, backend.DeviceCount())
+
+		discovered, err := backend.DiscoverDevices()
+		assert.NoError(t, err)
+		assert.Len(t, discovered, 2)
+		assert.Equal(t, 1, discovered[0].Index)
+		assert.Equal(t, "GPU-1", discovered[0].UUID)
+		assert.Equal(t, 2, discovered[1].Index)
+		assert.Equal(t, "GPU-2", discovered[1].UUID)
+
+		// GPU 0 failed to open and must not resolve to GPU 1
+		_, err = backend.GetDevice(0)
+		assert.ErrorIs(t, err, gpu.ErrGPUNotFound{DeviceIndex: 0})
+
+		dev1, err := backend.GetDevice(1)
+		assert.NoError(t, err)
+		assert.Equal(t, 1, dev1.Index())
+		assert.Equal(t, "GPU-1", dev1.UUID())
+
+		dev2, err := backend.GetDevice(2)
+		assert.NoError(t, err)
+		assert.Equal(t, 2, dev2.Index())
+		assert.Equal(t, "GPU-2", dev2.UUID())
+
+		mockLib.AssertExpectations(t)
+		mockHandle1.AssertExpectations(t)
+		mockHandle2.AssertExpectations(t)
 	})
 }
 

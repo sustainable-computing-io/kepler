@@ -155,7 +155,7 @@ func TestSharingModeDetector_DetectAllModes(t *testing.T) {
 		mockDevice0 := new(MockNVMLDevice)
 		mockDevice1 := new(MockNVMLDevice)
 
-		mockBackend.On("DeviceCount").Return(2)
+		mockBackend.On("DiscoverDevices").Return([]gpu.GPUDevice{{Index: 0}, {Index: 1}}, nil)
 		mockBackend.On("GetDevice", 0).Return(mockDevice0, nil)
 		mockBackend.On("GetDevice", 1).Return(mockDevice1, nil)
 
@@ -182,7 +182,7 @@ func TestSharingModeDetector_DetectAllModes(t *testing.T) {
 	t.Run("device error sets unknown mode", func(t *testing.T) {
 		mockBackend := new(MockNVMLBackend)
 
-		mockBackend.On("DeviceCount").Return(1)
+		mockBackend.On("DiscoverDevices").Return([]gpu.GPUDevice{{Index: 0}}, nil)
 		mockBackend.On("GetDevice", 0).Return(nil, gpu.ErrGPUNotFound{DeviceIndex: 0})
 
 		detector := NewSharingModeDetector(nil, mockBackend)
@@ -197,7 +197,7 @@ func TestSharingModeDetector_DetectAllModes(t *testing.T) {
 
 	t.Run("zero devices", func(t *testing.T) {
 		mockBackend := new(MockNVMLBackend)
-		mockBackend.On("DeviceCount").Return(0)
+		mockBackend.On("DiscoverDevices").Return([]gpu.GPUDevice{}, nil)
 
 		detector := NewSharingModeDetector(nil, mockBackend)
 		modes, err := detector.DetectAllModes()
@@ -207,13 +207,57 @@ func TestSharingModeDetector_DetectAllModes(t *testing.T) {
 
 		mockBackend.AssertExpectations(t)
 	})
+
+	t.Run("non-contiguous device indices preserve NVML index keys", func(t *testing.T) {
+		mockBackend := new(MockNVMLBackend)
+		mockDevice1 := new(MockNVMLDevice)
+		mockDevice2 := new(MockNVMLDevice)
+
+		mockBackend.On("DiscoverDevices").Return([]gpu.GPUDevice{
+			{Index: 1, UUID: "GPU-1"},
+			{Index: 2, UUID: "GPU-2"},
+		}, nil)
+		mockBackend.On("GetDevice", 1).Return(mockDevice1, nil)
+		mockBackend.On("GetDevice", 2).Return(mockDevice2, nil)
+
+		mockDevice1.On("IsMIGEnabled").Return(true, nil)
+		mockDevice2.On("IsMIGEnabled").Return(false, nil)
+		mockDevice2.On("GetComputeMode").Return(ComputeModeDefault, nil)
+
+		detector := NewSharingModeDetector(nil, mockBackend)
+		modes, err := detector.DetectAllModes()
+
+		assert.NoError(t, err)
+		assert.Len(t, modes, 2)
+		_, hasZero := modes[0]
+		assert.False(t, hasZero)
+		assert.Equal(t, gpu.SharingModePartitioned, modes[1])
+		assert.Equal(t, gpu.SharingModeTimeSlicing, modes[2])
+
+		mockBackend.AssertExpectations(t)
+		mockDevice1.AssertExpectations(t)
+		mockDevice2.AssertExpectations(t)
+	})
+
+	t.Run("discover devices error returns error", func(t *testing.T) {
+		mockBackend := new(MockNVMLBackend)
+		mockBackend.On("DiscoverDevices").Return(nil, gpu.ErrGPUNotInitialized{})
+
+		detector := NewSharingModeDetector(nil, mockBackend)
+		modes, err := detector.DetectAllModes()
+
+		assert.Error(t, err)
+		assert.Nil(t, modes)
+
+		mockBackend.AssertExpectations(t)
+	})
 }
 
 func TestSharingModeDetector_Refresh(t *testing.T) {
 	mockBackend := new(MockNVMLBackend)
 	mockDevice := new(MockNVMLDevice)
 
-	mockBackend.On("DeviceCount").Return(1)
+	mockBackend.On("DiscoverDevices").Return([]gpu.GPUDevice{{Index: 0}}, nil)
 	mockBackend.On("GetDevice", 0).Return(mockDevice, nil)
 	mockDevice.On("IsMIGEnabled").Return(false, nil)
 	mockDevice.On("GetComputeMode").Return(ComputeModeDefault, nil)
@@ -231,7 +275,7 @@ func TestSharingModeDetector_GetCachedMode(t *testing.T) {
 	mockBackend := new(MockNVMLBackend)
 	mockDevice := new(MockNVMLDevice)
 
-	mockBackend.On("DeviceCount").Return(1)
+	mockBackend.On("DiscoverDevices").Return([]gpu.GPUDevice{{Index: 0}}, nil)
 	mockBackend.On("GetDevice", 0).Return(mockDevice, nil)
 	mockDevice.On("IsMIGEnabled").Return(true, nil)
 
