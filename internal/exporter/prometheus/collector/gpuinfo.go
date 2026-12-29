@@ -22,6 +22,7 @@ type gpuInfoCollector struct {
 
 // NewGPUInfoCollector creates a GPUInfoCollector that exports GPU device information.
 func NewGPUInfoCollector(pm PowerDataProvider, nodeName string) *gpuInfoCollector {
+	nodeName = sanitizeLabelValue(nodeName)
 	return &gpuInfoCollector{
 		pm:       pm,
 		nodeName: nodeName,
@@ -57,9 +58,9 @@ func (c *gpuInfoCollector) collectGPUInfo(ch chan<- prom.Metric, gpuStats []moni
 			prom.GaugeValue,
 			1,
 			fmt.Sprintf("%d", stats.DeviceIndex),
-			stats.UUID,
-			stats.Name,
-			stats.Vendor,
+			sanitizeLabelValue(stats.UUID),
+			sanitizeLabelValue(stats.Name),
+			sanitizeLabelValue(stats.Vendor),
 		)
 	}
 }

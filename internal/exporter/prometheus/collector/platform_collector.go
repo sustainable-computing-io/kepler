@@ -50,8 +50,8 @@ func NewRedfishCollector(redfish RedfishDataProvider, logger *slog.Logger) (*Pla
 	return &PlatformCollector{
 		logger:   logger,
 		redfish:  redfish,
-		nodeName: redfish.NodeName(),
-		bmcID:    redfish.BMCID(),
+		nodeName: sanitizeLabelValue(redfish.NodeName()),
+		bmcID:    sanitizeLabelValue(redfish.BMCID()),
 		wattsDesc: prometheus.NewDesc(
 			prometheus.BuildFQName(keplerNS, platformSubsystem, "watts"),
 			"Current platform power in watts from BMC (PowerSubsystem or deprecated Power API)",
@@ -85,7 +85,15 @@ func (c *PlatformCollector) Collect(ch chan<- prometheus.Metric) {
 	for _, chassis := range powerReading.Chassis {
 		for _, reading := range chassis.Readings {
 			// Label order must match the descriptor: source, node_name, bmc_id, chassis_id, source_id, source_name, source_type
-			labels := []string{"redfish", c.nodeName, c.bmcID, chassis.ID, reading.SourceID, reading.SourceName, string(reading.SourceType)}
+			labels := []string{
+				"redfish",
+				c.nodeName,
+				c.bmcID,
+				sanitizeLabelValue(chassis.ID),
+				sanitizeLabelValue(reading.SourceID),
+				sanitizeLabelValue(reading.SourceName),
+				sanitizeLabelValue(string(reading.SourceType)),
+			}
 
 			// Emit current power metric (output from PowerSupply or consumption from PowerControl)
 			ch <- prometheus.MustNewConstMetric(
