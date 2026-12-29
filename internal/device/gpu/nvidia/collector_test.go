@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -59,7 +60,6 @@ func TestGPUPowerCollector_Init(t *testing.T) {
 		mockBackend.On("DiscoverDevices").Return([]gpu.GPUDevice{
 			{Index: 0, UUID: "GPU-123", Name: "Test GPU", Vendor: gpu.VendorNVIDIA},
 		}, nil)
-		mockBackend.On("DeviceCount").Return(1)
 		mockBackend.On("GetDevice", 0).Return(mockDevice, nil)
 		mockDevice.On("IsMIGEnabled").Return(false, nil)
 		mockDevice.On("GetComputeMode").Return(ComputeModeDefault, nil)
@@ -127,7 +127,6 @@ func TestGPUPowerCollector_Init(t *testing.T) {
 		mockBackend.On("DiscoverDevices").Return([]gpu.GPUDevice{
 			{Index: 0, UUID: "GPU-123", Name: "Test GPU", Vendor: gpu.VendorNVIDIA},
 		}, nil)
-		mockBackend.On("DeviceCount").Return(1)
 		mockBackend.On("GetDevice", 0).Return(nil, gpu.ErrGPUNotFound{DeviceIndex: 0})
 
 		collector := &GPUPowerCollector{
@@ -155,8 +154,7 @@ func TestGPUPowerCollector_Init(t *testing.T) {
 		mockBackend.On("Init").Return(nil).Once()
 		mockBackend.On("DiscoverDevices").Return([]gpu.GPUDevice{
 			{Index: 0, UUID: "GPU-123", Name: "Test GPU", Vendor: gpu.VendorNVIDIA},
-		}, nil).Once()
-		mockBackend.On("DeviceCount").Return(1).Once()
+		}, nil).Times(2)
 		mockBackend.On("GetDevice", 0).Return(mockDevice, nil).Once()
 		mockDevice.On("IsMIGEnabled").Return(false, nil).Once()
 		mockDevice.On("GetComputeMode").Return(ComputeModeDefault, nil).Once()
@@ -1439,7 +1437,6 @@ func TestGPUPowerCollector_Init_DetectAllModesErrorPath(t *testing.T) {
 	mockBackend.On("DiscoverDevices").Return([]gpu.GPUDevice{
 		{Index: 0, UUID: "GPU-123", Name: "Test GPU", Vendor: gpu.VendorNVIDIA},
 	}, nil)
-	mockBackend.On("DeviceCount").Return(1)
 	// GetDevice fails, which causes DetectAllModes to set mode to Unknown
 	mockBackend.On("GetDevice", 0).Return(nil, errors.New("device error"))
 
@@ -2063,7 +2060,6 @@ func TestGPUPowerCollector_Init_withMIG(t *testing.T) {
 	mockBackend.On("DiscoverDevices").Return([]gpu.GPUDevice{
 		{Index: 0, UUID: "GPU-123", Name: "A100"},
 	}, nil)
-	mockBackend.On("DeviceCount").Return(1)
 	mockBackend.On("GetDevice", 0).Return(mockDevice, nil)
 	mockDevice.On("IsMIGEnabled").Return(true, nil)
 	// MIG enumeration calls
@@ -2496,7 +2492,6 @@ func TestGPUPowerCollector_Init_dcgmEndpoint(t *testing.T) {
 		mockBackend.On("DiscoverDevices").Return([]gpu.GPUDevice{
 			{Index: 0, UUID: "GPU-123", Name: "A100"},
 		}, nil)
-		mockBackend.On("DeviceCount").Return(1)
 		mockBackend.On("GetDevice", 0).Return(mockDevice, nil)
 		mockDevice.On("IsMIGEnabled").Return(true, nil)
 		mockDevice.On("GetMIGInstances").Return([]MIGInstance{
@@ -2537,7 +2532,6 @@ func TestGPUPowerCollector_Init_dcgmEndpoint(t *testing.T) {
 		mockBackend.On("DiscoverDevices").Return([]gpu.GPUDevice{
 			{Index: 0, UUID: "GPU-123", Name: "A100"},
 		}, nil)
-		mockBackend.On("DeviceCount").Return(1)
 		mockBackend.On("GetDevice", 0).Return(mockDevice, nil)
 		mockDevice.On("IsMIGEnabled").Return(true, nil)
 		mockDevice.On("GetMIGInstances").Return([]MIGInstance{
@@ -2588,3 +2582,86 @@ func TestGPUPowerCollector_Shutdown_dcgmError(t *testing.T) {
 
 // Ensure interface implementation
 var _ gpu.GPUPowerMeter = (*GPUPowerCollector)(nil)
+
+func TestGPUPowerCollector_PartialInitThreeGPUsPreservesIndices(t *testing.T) {
+	// Three GPUs where GPU 0 fails to open at startup:
+	// - GPU 1 (index 1, UUID GPU-1) is in MIG mode drawing 100W with PID 101
+	// - GPU 2 (index 2, UUID GPU-2) is in time-slicing mode drawing 300W with PID 202
+	mockLib := new(mockNvmlLib)
+	mockHandle1 := new(mockDeviceHandle)
+	mockHandle2 := new(mockDeviceHandle)
+
+	mockLib.On("Init").Return(nvml.SUCCESS)
+	mockLib.On("DeviceGetCount").Return(3, nvml.SUCCESS)
+	mockLib.On("DeviceGetHandleByIndex", 0).Return(nil, nvml.ERROR_GPU_IS_LOST)
+	mockLib.On("ErrorString", nvml.ERROR_GPU_IS_LOST).Return("GPU is lost")
+
+	mockLib.On("DeviceGetHandleByIndex", 1).Return(mockHandle1, nvml.SUCCESS)
+	mockHandle1.On("GetUUID").Return("GPU-1", nvml.SUCCESS)
+	mockHandle1.On("GetName").Return("NVIDIA A100 #1", nvml.SUCCESS)
+	mockHandle1.On("GetMigMode").Return(nvml.DEVICE_MIG_ENABLE, nvml.DEVICE_MIG_ENABLE, nvml.SUCCESS)
+	mockHandle1.On("GetMaxMigDeviceCount").Return(0, nvml.SUCCESS)
+	mockHandle1.On("GetGpuInstanceProfileInfo", mock.Anything).Return(nvml.GpuInstanceProfileInfo{}, nvml.ERROR_NOT_SUPPORTED)
+	mockHandle1.On("GetPowerUsage").Return(uint32(100_000), nvml.SUCCESS) // 100W in mW
+	mockHandle1.On("GetComputeRunningProcesses").Return([]nvml.ProcessInfo{
+		{Pid: 101, UsedGpuMemory: 1024},
+	}, nvml.SUCCESS)
+
+	mockLib.On("DeviceGetHandleByIndex", 2).Return(mockHandle2, nvml.SUCCESS)
+	mockHandle2.On("GetUUID").Return("GPU-2", nvml.SUCCESS)
+	mockHandle2.On("GetName").Return("NVIDIA A100 #2", nvml.SUCCESS)
+	mockHandle2.On("GetMigMode").Return(nvml.DEVICE_MIG_DISABLE, nvml.DEVICE_MIG_DISABLE, nvml.SUCCESS)
+	mockHandle2.On("GetComputeMode").Return(nvml.COMPUTEMODE_DEFAULT, nvml.SUCCESS)
+	mockHandle2.On("GetPowerUsage").Return(uint32(300_000), nvml.SUCCESS) // 300W in mW
+	mockHandle2.On("GetComputeRunningProcesses").Return([]nvml.ProcessInfo{
+		{Pid: 202, UsedGpuMemory: 2048},
+	}, nvml.SUCCESS)
+	mockHandle2.On("GetProcessUtilization", mock.Anything).Return([]nvml.ProcessUtilizationSample{
+		{Pid: 202, SmUtil: 80, TimeStamp: 1000},
+	}, nvml.SUCCESS)
+
+	backend := newNVMLBackendWithLib(slog.Default(), mockLib)
+	collector := &GPUPowerCollector{
+		logger:           slog.Default(),
+		nvml:             backend,
+		minObservedPower: make(map[string]float64),
+		idleObserved:     make(map[string]bool),
+		sharingModes:     make(map[int]gpu.SharingMode),
+		dcgmEndpoint:     "http://127.0.0.1:1/metrics",
+	}
+
+	err := collector.Init()
+	assert.NoError(t, err)
+
+	// Discovered devices retain their real NVML indices (1 and 2)
+	devices := collector.Devices()
+	assert.Len(t, devices, 2)
+	assert.Equal(t, 1, devices[0].Index)
+	assert.Equal(t, "GPU-1", devices[0].UUID)
+	assert.Equal(t, 2, devices[1].Index)
+	assert.Equal(t, "GPU-2", devices[1].UUID)
+
+	// Sharing modes are keyed by real NVML index, not compacted slice position
+	_, hasZeroMode := collector.sharingModes[0]
+	assert.False(t, hasZeroMode)
+	assert.Equal(t, gpu.SharingModePartitioned, collector.sharingModes[1])
+	assert.Equal(t, gpu.SharingModeTimeSlicing, collector.sharingModes[2])
+
+	// Power queries resolve each GPU's own readings without shifting
+	_, err = collector.GetPowerUsage(0)
+	assert.ErrorIs(t, err, gpu.ErrGPUNotFound{DeviceIndex: 0})
+
+	power1, err := collector.GetPowerUsage(1)
+	assert.NoError(t, err)
+	assert.InDelta(t, 100.0, power1.Watts(), 0.001)
+
+	power2, err := collector.GetPowerUsage(2)
+	assert.NoError(t, err)
+	assert.InDelta(t, 300.0, power2.Watts(), 0.001)
+
+	// Process attribution works for both healthy GPUs without dropping GPU 1 or GPU 2
+	procPower, err := collector.GetProcessPower()
+	assert.NoError(t, err)
+	assert.InDelta(t, 100.0, procPower[101], 0.001)
+	assert.InDelta(t, 300.0, procPower[202], 0.001)
+}
