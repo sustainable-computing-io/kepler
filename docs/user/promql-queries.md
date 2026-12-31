@@ -84,7 +84,7 @@ topk(10, sum by (container_name, container_id) (kepler_container_cpu_watts{zone=
 ### Container Power Consumption per Node
 
 ```promql
-sum by (container_name, node_name) (kepler_container_cpu_watts{zone="package", state="running"})
+sum by (container_name, container_id, node_name) (kepler_container_cpu_watts{zone="package", state="running"})
 ```
 
 ---
