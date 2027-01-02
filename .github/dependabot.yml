@@ -46,3 +46,27 @@ updates:
     open-pull-requests-limit: 5
     labels:
       - dependencies
+  - package-ecosystem: pip
+    directory: /.github
+    schedule:
+      day: monday
+      interval: weekly
+    groups:
+      pip-dependencies:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+  - package-ecosystem: docker
+    directories:
+      - /
+      - /compose/monitoring/grafana
+      - /compose/monitoring/prometheus
+      - /hack
+    schedule:
+      day: monday
+      interval: weekly
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
